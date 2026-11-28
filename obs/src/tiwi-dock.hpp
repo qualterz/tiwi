@@ -3,10 +3,8 @@
 #include <QWidget>
 #include <QElapsedTimer>
 #include <QLabel>
-#include <QLineEdit>
 #include <QPushButton>
 #include <QTimer>
-#include <QToolButton>
 
 #include <obs-frontend-api.h>
 #include "tiwi_obs.h"
@@ -30,14 +28,12 @@ private slots:
     void onToggleStream();
     void onCopyLink();
     void onRegenerateToken();
-    void onTokenEdited();
     void onPollMetrics();
     void onOutputStopped();
 
 private:
     void loadConfig();
     void saveConfig() const;
-    void applyTokenIfChanged();
     void restartEngine();
     void startStandaloneStream();
     void stopStandaloneStream();
@@ -70,8 +66,7 @@ private:
     QLabel *outLabel_ = nullptr;
     QLabel *rttLabel_ = nullptr;
     QLabel *errorLabel_ = nullptr;
-    QLineEdit *tokenEdit_ = nullptr;
-    QToolButton *regenBtn_ = nullptr;
+    QPushButton *regenBtn_ = nullptr;
     QPushButton *toggleBtn_ = nullptr;
     QPushButton *copyLinkBtn_ = nullptr;
     QTimer *pollTimer_ = nullptr;

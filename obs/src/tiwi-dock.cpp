@@ -11,6 +11,7 @@
 #include <QMainWindow>
 #include <QMessageBox>
 #include <QMetaObject>
+#include <QPainter>
 #include <QPointer>
 #include <QStyle>
 #include <QVBoxLayout>
@@ -25,12 +26,22 @@
 
 namespace {
 
-QPixmap loadThemeIcon(const QString &primary, const QString &fallback, int size = 14) {
+QPixmap loadThemeIcon(const QString &primary, const QString &fallback, int size = 14, qreal opacity = 1.0) {
     QIcon icon(primary);
     if (icon.isNull() && !fallback.isEmpty()) {
         icon = QIcon(fallback);
     }
-    return icon.pixmap(size, size);
+    QPixmap pm = icon.pixmap(size, size);
+    if (opacity >= 0.99 || pm.isNull()) {
+        return pm;
+    }
+    QPixmap faded(pm.size());
+    faded.setDevicePixelRatio(pm.devicePixelRatio());
+    faded.fill(Qt::transparent);
+    QPainter p(&faded);
+    p.setOpacity(opacity);
+    p.drawPixmap(0, 0, pm);
+    return faded;
 }
 
 QString formatUptime(qint64 totalSec) {
@@ -277,28 +288,25 @@ TiwiDock::TiwiDock(QWidget *parent) : QWidget(parent) {
     root->setSpacing(0);
 
     auto *controls = new QVBoxLayout();
-    controls->setContentsMargins(4, 4, 4, 4);
-    controls->setSpacing(4);
+    controls->setContentsMargins(5, 4, 5, 4);
+    controls->setSpacing(0);
 
     toggleBtn_ = new QPushButton("Start Streaming", this);
     toggleBtn_->setCheckable(true);
-    copyLinkBtn_ = new QPushButton("Copy Link", this);
     controls->addWidget(toggleBtn_);
-    controls->addWidget(copyLinkBtn_);
 
-    auto *tokenRow = new QHBoxLayout();
-    tokenRow->setContentsMargins(0, 0, 0, 0);
-    tokenRow->setSpacing(4);
-    tokenEdit_ = new QLineEdit(QString::fromStdString(token_), this);
-    tokenEdit_->setPlaceholderText("Stream token");
-    tokenEdit_->setCursorPosition(0);
-    regenBtn_ = new QToolButton(this);
+    auto *linkRow = new QHBoxLayout();
+    linkRow->setContentsMargins(0, 0, 0, 0);
+    linkRow->setSpacing(4);
+    copyLinkBtn_ = new QPushButton("Copy Link", this);
+    regenBtn_ = new QPushButton(this);
     regenBtn_->setProperty("class", "icon-refresh");
-    regenBtn_->setToolTip("Regenerate token");
-    regenBtn_->setAccessibleName("Regenerate token");
-    tokenRow->addWidget(tokenEdit_, 1);
-    tokenRow->addWidget(regenBtn_);
-    controls->addLayout(tokenRow);
+    regenBtn_->setStyleSheet("QPushButton { padding-left: 0px; padding-right: 0px; }");
+    regenBtn_->setToolTip("Regenerate link");
+    regenBtn_->setAccessibleName("Regenerate link");
+    linkRow->addWidget(copyLinkBtn_, 1);
+    linkRow->addWidget(regenBtn_);
+    controls->addLayout(linkRow);
 
     errorLabel_ = new QLabel(this);
     errorLabel_->setWordWrap(true);
@@ -335,7 +343,7 @@ TiwiDock::TiwiDock(QWidget *parent) : QWidget(parent) {
             cell->setProperty("tiwiSep", true);
         }
         auto *lay = new QHBoxLayout(cell);
-        lay->setContentsMargins(8, 3, 8, 3);
+        lay->setContentsMargins(8, 5, 8, 5);
         lay->setSpacing(5);
         lay->setAlignment(Qt::AlignCenter);
         barLayout->addWidget(cell, stretch);
@@ -345,7 +353,6 @@ TiwiDock::TiwiDock(QWidget *parent) : QWidget(parent) {
     // Segment 1: Viewers count with OBS eye icon
     auto *viewersCell = makeSegment(false);
     viewersIconLabel_ = new QLabel(statusBar);
-    viewersIconLabel_->setPixmap(loadThemeIcon("theme:Dark/visible.svg", ":/res/images/visible.svg", 14));
     viewersIconLabel_->setFixedSize(14, 14);
     viewersIconLabel_->setAlignment(Qt::AlignCenter);
     viewersIconLabel_->setToolTip("Viewers");
@@ -388,8 +395,7 @@ TiwiDock::TiwiDock(QWidget *parent) : QWidget(parent) {
 
     connect(toggleBtn_, &QPushButton::clicked, this, &TiwiDock::onToggleStream);
     connect(copyLinkBtn_, &QPushButton::clicked, this, &TiwiDock::onCopyLink);
-    connect(regenBtn_, &QToolButton::clicked, this, &TiwiDock::onRegenerateToken);
-    connect(tokenEdit_, &QLineEdit::editingFinished, this, &TiwiDock::onTokenEdited);
+    connect(regenBtn_, &QPushButton::clicked, this, &TiwiDock::onRegenerateToken);
 
     restartEngine();
     streaming_ = false;
@@ -413,6 +419,10 @@ void TiwiDock::changeEvent(QEvent *event) {
 }
 
 void TiwiDock::updateStatusBarMinWidths() {
+    if (copyLinkBtn_ && regenBtn_) {
+        copyLinkBtn_->ensurePolished();
+        regenBtn_->setFixedWidth(qMax(copyLinkBtn_->sizeHint().height() - 4, 24));
+    }
     if (!uptimeLabel_) {
         return;
     }
@@ -608,23 +618,6 @@ void TiwiDock::saveConfig() const {
     bfree(path);
 }
 
-void TiwiDock::applyTokenIfChanged() {
-    if (streaming_) {
-        return;
-    }
-    const std::string entered = tokenEdit_->text().trimmed().toStdString();
-    if (entered.empty()) {
-        tokenEdit_->setText(QString::fromStdString(token_));
-        tokenEdit_->setCursorPosition(0);
-        return;
-    }
-    if (entered != token_) {
-        token_ = entered;
-        saveConfig();
-        restartEngine();
-    }
-}
-
 void TiwiDock::restartEngine() {
     tiwi_output_set_engine(nullptr);
     if (engine_) {
@@ -667,7 +660,6 @@ void TiwiDock::releaseOutput() {
 
 void TiwiDock::startStandaloneStream() {
     clearError();
-    applyTokenIfChanged();
     if (!engine_) {
         restartEngine();
     }
@@ -836,7 +828,6 @@ void TiwiDock::onToggleStream() {
 }
 
 void TiwiDock::onCopyLink() {
-    applyTokenIfChanged();
     if (!engine_) {
         return;
     }
@@ -858,8 +849,8 @@ void TiwiDock::onRegenerateToken() {
     }
     const auto reply = QMessageBox::question(
         this,
-        "Regenerate Token",
-        "Generate a new stream token? Existing watch links will stop working.",
+        "Regenerate link",
+        "Create a new watch link? Existing links will stop working.",
         QMessageBox::Yes | QMessageBox::No,
         QMessageBox::No
     );
@@ -869,15 +860,9 @@ void TiwiDock::onRegenerateToken() {
     char buf[128] = {};
     if (tiwi_generate_token(buf, sizeof(buf))) {
         token_ = buf;
-        tokenEdit_->setText(QString::fromStdString(token_));
-        tokenEdit_->setCursorPosition(0);
         saveConfig();
         restartEngine();
     }
-}
-
-void TiwiDock::onTokenEdited() {
-    applyTokenIfChanged();
 }
 
 void TiwiDock::showFirstRunDialog() {
@@ -892,9 +877,9 @@ void TiwiDock::showFirstRunDialog() {
     box.setText("Update OBS streaming settings for Tiwi?");
     box.setInformativeText(
         QString(
-            "Tiwi uses your OBS streaming settings (Settings -> Output -> Streaming).\n\n"
-            "This updates your current OBS profile to %1, 4000 kbps CBR, and low latency.\n\n"
-            "You can change these settings at any time in OBS Settings -> Output."
+            "Tiwi uses your OBS streaming settings (Settings > Output > Streaming).\n\n"
+            "If you apply the defaults, Tiwi will set your current OBS profile to %1, 4000 kbps CBR, and low latency. "
+            "You can change these settings at any time in Settings > Output."
         )
             .arg(rec.displayName)
     );
@@ -982,8 +967,11 @@ void TiwiDock::onPollMetrics() {
 void TiwiDock::updateUiState() {
     toggleBtn_->setText(streaming_ ? "Stop Streaming" : "Start Streaming");
     toggleBtn_->setChecked(streaming_);
-    tokenEdit_->setEnabled(!streaming_);
     regenBtn_->setEnabled(!streaming_);
+
+    viewersIconLabel_->setPixmap(
+        loadThemeIcon("theme:Dark/visible.svg", ":/res/images/visible.svg", 14, streaming_ ? 1.0 : 0.4)
+    );
 
     if (streaming_) {
         if (!streamTimer_.isValid()) {
