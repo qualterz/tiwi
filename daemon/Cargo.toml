@@ -11,6 +11,11 @@ name = "tiwi"
 path = "src/main.rs"
 required-features = ["cli"]
 
+[[bin]]
+name = "tiwi-sim"
+path = "src/bin/sim.rs"
+required-features = ["sim"]
+
 [features]
 default = ["cli", "whip"]
 cli = [
@@ -22,6 +27,7 @@ cli = [
     "whip",
 ]
 whip = ["dep:axum"]
+sim = ["dep:clap"]
 
 [dependencies]
 aes-gcm = "0.10"

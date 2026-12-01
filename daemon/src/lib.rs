@@ -1,5 +1,7 @@
 pub mod relay;
 pub mod signal;
+#[cfg(feature = "sim")]
+pub mod sim;
 #[cfg(feature = "whip")]
 pub mod whip;
 
