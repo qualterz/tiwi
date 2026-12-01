@@ -45,9 +45,14 @@ use crate::whip::{WhipAccepted, WhipCommand, WhipError};
 /// Commands accepted by the direct-frame relay ingest (`run_direct`).
 #[derive(Debug)]
 pub enum DirectCommand {
-    Start { video: DirectVideoConfig },
+    Start {
+        video: DirectVideoConfig,
+        run_ts: String,
+    },
     Frame(EncodedFrame),
-    Stop,
+    Stop {
+        done: Option<oneshot::Sender<()>>,
+    },
 }
 
 const VIEWER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -562,7 +567,6 @@ fn fanout_shared_rtp(pkt: SharedRtp, shards: &[ShardHandle]) {
 /// bypassing WHIP HTTP/DTLS ingest while reusing the exact same sharded WebRTC egress engine.
 pub async fn run_direct(
     config: RelayConfig,
-    mut metrics_writer: Option<MetricsWriter>,
     status_tx: watch::Sender<Option<MetricsSnapshot>>,
     mut direct_rx: mpsc::Receiver<DirectCommand>,
     mut offer_rx: mpsc::Receiver<ViewerOffer>,
@@ -612,6 +616,7 @@ pub async fn run_direct(
     info!(shards = shard_count, "Direct media relay ready");
 
     let mut packetizer: Option<FramePacketizer> = None;
+    let mut metrics_writer: Option<MetricsWriter> = None;
     let mut metrics = RelayMetrics::new(Instant::now());
     let mut metrics_rollup = MetricsRollup::new(STDOUT_ROLLUP_TICKS);
     let mut rtp_scratch: Vec<SharedRtp> = Vec::with_capacity(16);
@@ -630,6 +635,7 @@ pub async fn run_direct(
                 if *shutdown_rx.borrow() {
                     debug!("Direct media relay shutting down");
                     if packetizer.take().is_some() {
+                        info!("Direct stream stopped");
                         for shard in &shards {
                             let _ = shard.tx.send(ShardMsg::ClearViewers);
                         }
@@ -643,13 +649,25 @@ pub async fn run_direct(
 
             Some(cmd) = direct_rx.recv() => {
                 match cmd {
-                    DirectCommand::Start { video } => {
+                    DirectCommand::Start { video, run_ts } => {
                         if packetizer.is_some() {
                             for shard in &shards {
                                 let _ = shard.tx.send(ShardMsg::ClearViewers);
                             }
                             metrics.reset_ingest();
                         }
+                        if let Some(writer) = metrics_writer.take() {
+                            writer.finish();
+                        }
+                        metrics_writer = config.logs_dir.as_deref().and_then(|dir| {
+                            match MetricsWriter::open(dir, &run_ts) {
+                                Ok(w) => Some(w),
+                                Err(e) => {
+                                    warn!(dir = %dir.display(), err = %e, "Could not open metrics file");
+                                    None
+                                }
+                            }
+                        });
                         let p = FramePacketizer::new(&video);
                         let (codec, _) = p.video_spec();
                         info!(codec = %codec, "Direct stream started");
@@ -668,7 +686,7 @@ pub async fn run_direct(
                             }
                         }
                     }
-                    DirectCommand::Stop => {
+                    DirectCommand::Stop { done } => {
                         if packetizer.take().is_some() {
                             info!("Direct stream stopped");
                             for shard in &shards {
@@ -676,6 +694,13 @@ pub async fn run_direct(
                             }
                             metrics.reset_ingest();
                             let _ = signal_tx.try_send(SignalEvent::StreamStop);
+                        }
+                        if let Some(writer) = metrics_writer.take() {
+                            writer.finish();
+                        }
+                        status_tx.send_replace(None);
+                        if let Some(tx) = done {
+                            let _ = tx.send(());
                         }
                     }
                 }

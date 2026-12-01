@@ -7,13 +7,12 @@ pub mod whip;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::time::SystemTime;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
-use tokio::sync::{mpsc, watch};
-use tracing::{info, warn};
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::info;
 
 pub use relay::DirectCommand;
 pub use relay::metrics::{MetricsSnapshot, MetricsWriter, format_utc_filename_ts, prune_old_files};
@@ -108,17 +107,6 @@ impl DirectEngine {
                 };
 
                 rt.block_on(async move {
-                    let run_ts = format_utc_filename_ts(SystemTime::now());
-                    let metrics_writer = config.logs_dir.as_deref().and_then(|dir| {
-                        match MetricsWriter::open(dir, &run_ts) {
-                            Ok(w) => Some(w),
-                            Err(e) => {
-                                warn!(dir = %dir.display(), err = %e, "Could not open metrics file");
-                                None
-                            }
-                        }
-                    });
-
                     let signal_task = tokio::spawn(signal::run(
                         config.mqtt_url.clone(),
                         config.token.clone(),
@@ -128,7 +116,6 @@ impl DirectEngine {
 
                     relay::run_direct(
                         config,
-                        metrics_writer,
                         status_tx,
                         direct_rx,
                         offer_rx,
@@ -157,9 +144,9 @@ impl DirectEngine {
     }
 
     /// Announces stream start and initializes the RTP packetizer for the given video codec.
-    pub fn start_stream(&self, video: DirectVideoConfig) -> bool {
+    pub fn start_stream(&self, video: DirectVideoConfig, run_ts: String) -> bool {
         self.direct_tx
-            .blocking_send(DirectCommand::Start { video })
+            .blocking_send(DirectCommand::Start { video, run_ts })
             .is_ok()
     }
 
@@ -170,7 +157,16 @@ impl DirectEngine {
 
     /// Tears down all viewer sessions and announces stream stop over signaling.
     pub fn stop_stream(&self) -> bool {
-        self.direct_tx.blocking_send(DirectCommand::Stop).is_ok()
+        let (tx, rx) = oneshot::channel();
+        if self
+            .direct_tx
+            .blocking_send(DirectCommand::Stop { done: Some(tx) })
+            .is_err()
+        {
+            return false;
+        }
+        let _ = rx.blocking_recv();
+        true
     }
 
     /// Returns the most recent 1-second metrics snapshot, or `None` when idle.

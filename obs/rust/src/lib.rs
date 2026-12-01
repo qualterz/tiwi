@@ -2,11 +2,12 @@
 
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::net::IpAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, RwLock};
 use std::time::SystemTime;
 
@@ -25,6 +26,8 @@ const MAX_LOG_FILES: usize = 20;
 pub type TiwiLogCallback = Option<unsafe extern "C" fn(level: c_int, message: *const c_char)>;
 
 static LOG_CALLBACK: RwLock<TiwiLogCallback> = RwLock::new(None);
+static STREAM_LOG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static STREAM_LOG_FILE: Mutex<Option<File>> = Mutex::new(None);
 static INIT_TRACING: Once = Once::new();
 
 struct ObsLogMakeWriter;
@@ -85,6 +88,50 @@ impl<'a> MakeWriter<'a> for ObsLogMakeWriter {
     }
 }
 
+struct StreamLogMakeWriter;
+
+enum StreamLogWriter {
+    Active(Vec<u8>),
+    Inactive,
+}
+
+impl io::Write for StreamLogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Self::Active(out) = self {
+            out.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for StreamLogWriter {
+    fn drop(&mut self) {
+        if let Self::Active(buf) = self
+            && !buf.is_empty()
+            && let Ok(mut guard) = STREAM_LOG_FILE.lock()
+            && let Some(file) = guard.as_mut()
+        {
+            let _ = file.write_all(buf);
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for StreamLogMakeWriter {
+    type Writer = StreamLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        if STREAM_LOG_ACTIVE.load(Ordering::Acquire) {
+            StreamLogWriter::Active(Vec::with_capacity(128))
+        } else {
+            StreamLogWriter::Inactive
+        }
+    }
+}
+
 fn open_log_file(dir: &Path, ts: &str) -> io::Result<(PathBuf, File)> {
     fs::create_dir_all(dir)?;
     let raw_path = dir.join(format!("{ts}.log"));
@@ -92,6 +139,31 @@ fn open_log_file(dir: &Path, ts: &str) -> io::Result<(PathBuf, File)> {
     let file = File::create(&path)?;
     prune_old_files(dir, MAX_LOG_FILES, |n| n.ends_with(".log"));
     Ok((path, file))
+}
+
+fn open_stream_log(dir: &Path, ts: &str) {
+    close_stream_log();
+    match open_log_file(dir, ts) {
+        Ok((path, file)) => {
+            if let Ok(mut guard) = STREAM_LOG_FILE.lock() {
+                *guard = Some(file);
+                STREAM_LOG_ACTIVE.store(true, Ordering::Release);
+            }
+            tracing::info!(path = %path.display(), "Log file");
+        }
+        Err(err) => {
+            tracing::warn!(dir = %dir.display(), err = %err, "Could not open log file");
+        }
+    }
+}
+
+fn close_stream_log() {
+    STREAM_LOG_ACTIVE.store(false, Ordering::Release);
+    if let Ok(mut guard) = STREAM_LOG_FILE.lock()
+        && let Some(mut file) = guard.take()
+    {
+        let _ = file.flush();
+    }
 }
 
 fn init_tracing() {
@@ -106,43 +178,16 @@ fn init_tracing() {
             .with_target(false)
             .with_writer(ObsLogMakeWriter);
 
-        let mut log_file_path = None;
-        let mut log_file_err = None;
-        let file_layer = if cfg!(test) {
-            None
-        } else {
-            default_logs_dir().and_then(|dir| {
-                let ts = format_utc_filename_ts(SystemTime::now());
-                match open_log_file(&dir, &ts) {
-                    Ok((path, file)) => {
-                        log_file_path = Some(path);
-                        Some(
-                            tracing_subscriber::fmt::layer()
-                                .with_ansi(false)
-                                .with_target(false)
-                                .with_writer(Mutex::new(file)),
-                        )
-                    }
-                    Err(e) => {
-                        log_file_err = Some((dir, e));
-                        None
-                    }
-                }
-            })
-        };
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(StreamLogMakeWriter);
 
         let _ = tracing_subscriber::registry()
             .with(filter)
             .with(obs_layer)
             .with(file_layer)
             .try_init();
-
-        if let Some((dir, err)) = log_file_err {
-            tracing::warn!(dir = %dir.display(), err = %err, "Could not open log file");
-        }
-        if let Some(path) = log_file_path {
-            tracing::info!(path = %path.display(), "Log file");
-        }
     });
 }
 
@@ -158,6 +203,7 @@ pub unsafe extern "C" fn tiwi_set_log_callback(cb: TiwiLogCallback) {
 
 pub struct TiwiEngine {
     inner: DirectEngine,
+    logs_dir: Option<PathBuf>,
 }
 
 #[repr(C)]
@@ -273,8 +319,9 @@ pub unsafe extern "C" fn tiwi_engine_create(cfg: *const TiwiConfig) -> *mut Tiwi
             relay_cfg.max_uplink_mbps = c.max_uplink_mbps.max(0.0);
         }
 
+        let logs_dir = relay_cfg.logs_dir.clone();
         match DirectEngine::start(relay_cfg) {
-            Ok(inner) => Box::into_raw(Box::new(TiwiEngine { inner })),
+            Ok(inner) => Box::into_raw(Box::new(TiwiEngine { inner, logs_dir })),
             Err(e) => {
                 tracing::error!(err = %e, "Failed to start Tiwi direct engine");
                 std::ptr::null_mut()
@@ -292,6 +339,7 @@ pub unsafe extern "C" fn tiwi_engine_destroy(engine: *mut TiwiEngine) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let boxed = unsafe { Box::from_raw(engine) };
         boxed.inner.shutdown();
+        close_stream_log();
     }));
 }
 
@@ -328,10 +376,21 @@ pub unsafe extern "C" fn tiwi_engine_start_stream(
         } else {
             Vec::new()
         };
-        eng.inner.start_stream(DirectVideoConfig {
-            codec: codec.into(),
-            extra_data: extra,
-        })
+        let run_ts = format_utc_filename_ts(SystemTime::now());
+        if let Some(dir) = eng.logs_dir.as_deref() {
+            open_stream_log(dir, &run_ts);
+        }
+        let ok = eng.inner.start_stream(
+            DirectVideoConfig {
+                codec: codec.into(),
+                extra_data: extra,
+            },
+            run_ts,
+        );
+        if !ok {
+            close_stream_log();
+        }
+        ok
     }))
     .unwrap_or(false)
 }
@@ -372,7 +431,9 @@ pub unsafe extern "C" fn tiwi_engine_stop_stream(engine: *mut TiwiEngine) -> boo
     }
     catch_unwind(AssertUnwindSafe(|| {
         let eng = unsafe { &*engine };
-        eng.inner.stop_stream()
+        let ok = eng.inner.stop_stream();
+        close_stream_log();
+        ok
     }))
     .unwrap_or(false)
 }
@@ -459,12 +520,13 @@ mod tests {
         let token = CString::new("test-token-123").unwrap();
         let mqtt = CString::new("ws://127.0.0.1:1/mqtt").unwrap();
         let stun = CString::new("").unwrap();
+        let public_ip = CString::new("127.0.0.1").unwrap();
         let cfg = TiwiConfig {
             token: token.as_ptr(),
             viewer_url: std::ptr::null(),
             mqtt_url: mqtt.as_ptr(),
             stun_server: stun.as_ptr(),
-            public_ip: std::ptr::null(),
+            public_ip: public_ip.as_ptr(),
             logs_dir: logs_cstr.as_ptr(),
             media_port: 0,
             max_peers: 2,
@@ -473,6 +535,9 @@ mod tests {
 
         let engine = unsafe { tiwi_engine_create(&cfg) };
         assert!(!engine.is_null());
+
+        // No log or metrics files should be created before the stream starts.
+        assert!(!logs_dir.exists());
 
         let mut url_buf = [0 as c_char; 256];
         assert!(unsafe { tiwi_engine_watch_url(engine, url_buf.as_mut_ptr(), url_buf.len()) });
@@ -485,9 +550,12 @@ mod tests {
             tiwi_engine_start_stream(engine, TiwiVideoCodec::H264, std::ptr::null(), 0)
         });
         let frame = [0u8, 0, 0, 1, 0x65, 0x88, 0x84];
-        assert!(unsafe {
-            tiwi_engine_push_frame(engine, true, true, 0, 1, 60, frame.as_ptr(), frame.len())
-        });
+        for i in 0..24 {
+            assert!(unsafe {
+                tiwi_engine_push_frame(engine, true, i == 0, i, 1, 10, frame.as_ptr(), frame.len())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
 
         let mut metrics = TiwiMetrics {
             live: false,
@@ -500,9 +568,55 @@ mod tests {
             codec: [0; 16],
         };
         assert!(unsafe { tiwi_engine_get_metrics(engine, &mut metrics) });
+        assert!(metrics.live);
+
+        // While streaming, both <ts>.log and <ts>.metrics.jsonl exist with the same timestamp,
+        // and metrics are written once per second.
+        let entries: Vec<String> = fs::read_dir(&logs_dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
+        let log_name = entries
+            .iter()
+            .find(|n| n.ends_with(".log"))
+            .expect("expected .log file while streaming");
+        let metrics_name = entries
+            .iter()
+            .find(|n| n.ends_with(".metrics.jsonl"))
+            .expect("expected .metrics.jsonl file while streaming");
+        let ts_log = log_name.strip_suffix(".log").unwrap();
+        let ts_metrics = metrics_name.strip_suffix(".metrics.jsonl").unwrap();
+        assert_eq!(ts_log, ts_metrics);
+
+        let metrics_text = fs::read_to_string(logs_dir.join(metrics_name)).unwrap();
+        let metric_lines: Vec<&str> = metrics_text.lines().filter(|l| !l.is_empty()).collect();
+        assert!(
+            metric_lines.len() >= 2,
+            "expected >= 2 1-second metric snapshots, got {}",
+            metric_lines.len()
+        );
+        assert!(
+            metric_lines
+                .iter()
+                .all(|l| l.contains("\"codec\":\"H264\""))
+        );
+
         assert!(unsafe { tiwi_engine_stop_stream(engine) });
+
+        // After stopping, metrics are compressed to .metrics.jsonl.gz and file logging stops.
+        tracing::info!("after-stop-log-sentinel");
+
+        assert!(!logs_dir.join(metrics_name).exists());
+        let gz_path = logs_dir.join(format!("{ts_metrics}.metrics.jsonl.gz"));
+        assert!(gz_path.exists());
+        assert!(fs::metadata(&gz_path).unwrap().len() > 0);
+
+        let log_text = fs::read_to_string(logs_dir.join(log_name)).unwrap();
+        assert!(log_text.contains("Direct stream started"));
+        assert!(log_text.contains("Direct stream stopped"));
+        assert!(!log_text.contains("after-stop-log-sentinel"));
+
         unsafe { tiwi_engine_destroy(engine) };
-        assert!(logs_dir.exists());
         let _ = fs::remove_dir_all(&logs_dir);
     }
 }
