@@ -1,8 +1,8 @@
 pub mod metrics;
-mod net;
+pub(crate) mod net;
 pub mod packetize;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -56,20 +56,23 @@ const INGEST_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(feature = "whip")]
 const PLI_COOLDOWN: Duration = Duration::from_secs(1);
 #[cfg(feature = "whip")]
-const PLI_CONNECT_RETRY: Duration = Duration::from_millis(500);
+const PLI_CONNECT_COOLDOWN: Duration = Duration::from_millis(500);
 const STUN_REFRESH_AGE: Duration = Duration::from_secs(20);
 const METRICS_INTERVAL: Duration = Duration::from_secs(1);
 const STDOUT_ROLLUP_TICKS: usize = 5;
-const RTX_CACHE_PACKETS: usize = 2048;
-const RTX_CACHE_AGE: Duration = Duration::from_secs(3);
-const RTX_RATIO_CAP: f32 = 0.20;
-const RTX_CONGESTED_RATIO_CAP: f32 = 0.10;
-const PACER_BYPASS_MAX_BYTES: usize = 256;
-const PACER_BURST_BYTES: f64 = 4.0 * 1024.0;
-const PACER_MIN_RATE_BPS: f64 = 15_000_000.0 / 8.0;
-const PACER_MAX_RATE_BPS: f64 = 80_000_000.0 / 8.0;
-const PACER_RATE_MULTIPLIER: f64 = 2.5;
-const PACER_MAX_QUEUE: usize = 512;
+pub(crate) const RTX_CACHE_PACKETS: usize = 2048;
+pub(crate) const RTX_CACHE_AGE: Duration = Duration::from_secs(3);
+pub(crate) const RTX_RATIO_CAP: f32 = 0.20;
+const PACER_MIN_BURST_BYTES: f64 = 4.0 * 1024.0;
+const PACER_MAX_BURST_BYTES: f64 = 256.0 * 1024.0;
+const PACER_BURST_WINDOW_SECS: f64 = 0.0015;
+const PACER_MIN_RATE_BPS: f64 = 2_500_000.0 / 8.0;
+const PACER_MAX_RATE_BPS: f64 = 1_200_000_000.0 / 8.0;
+const PACER_RATE_MULTIPLIER: f64 = 1.15;
+const PACER_RATE_WINDOW_SECS: f64 = 0.25;
+const PACER_MIN_QUEUE: usize = 1024;
+const PACER_MAX_QUEUE: usize = 16384;
+const PACER_QUEUE_PER_VIEWER: usize = 512;
 const SHARD_CHANNEL_CAP: usize = 2048;
 const MAX_UDP_BATCH: usize = 64;
 const MAX_SHARD_BATCH: usize = 64;
@@ -92,48 +95,140 @@ struct IngestSession {
     metrics_rollup: MetricsRollup,
 }
 
-struct ViewerSession {
-    id: String,
-    rtc: Rtc,
-    next_timeout: Instant,
-    created_at: Instant,
-    connected: bool,
-    remote_addr: Option<SocketAddr>,
-    video_mid: Option<Mid>,
-    audio_mid: Option<Mid>,
-    video_pt: Option<Pt>,
-    audio_pt: Option<Pt>,
-    video_seq: u64,
-    audio_seq: u64,
-    rtx_configured: bool,
-    last_rtt: Option<Duration>,
-    min_rtt: Option<Duration>,
-    last_loss: Option<f32>,
-    rtx_enabled: bool,
-    pacer: UdpPacer,
+pub(crate) trait UdpTransport {
+    fn send_to(&self, buf: &[u8], addr: SocketAddr) -> std::io::Result<usize>;
+    fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;
 }
 
-/// Per-viewer leaky-bucket UDP pacer that spreads large video/keyframe bursts over
-/// milliseconds while letting small control/audio packets (`<= 256 B`) bypass immediately.
-struct UdpPacer {
+impl UdpTransport for std::net::UdpSocket {
+    #[inline]
+    fn send_to(&self, buf: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        std::net::UdpSocket::send_to(self, buf, addr)
+    }
+
+    #[inline]
+    fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        std::net::UdpSocket::recv_from(self, buf)
+    }
+}
+
+pub(crate) struct ViewerSession {
+    pub(crate) id: String,
+    pub(crate) rtc: Rtc,
+    pub(crate) next_timeout: Instant,
+    pub(crate) created_at: Instant,
+    pub(crate) connected: bool,
+    pub(crate) remote_addr: Option<SocketAddr>,
+    pub(crate) video_mid: Option<Mid>,
+    pub(crate) audio_mid: Option<Mid>,
+    pub(crate) video_pt: Option<Pt>,
+    pub(crate) audio_pt: Option<Pt>,
+    pub(crate) video_seq: u64,
+    pub(crate) audio_seq: u64,
+    pub(crate) rtx_configured: bool,
+    pub(crate) last_rtt: Option<Duration>,
+    pub(crate) min_rtt: Option<Duration>,
+    pub(crate) last_loss: Option<f32>,
+    pub(crate) rtx_enabled: bool,
+    /// Symmetric NAT rebind latch: `(original_str0m_dest, current_nat_source)` once connected.
+    latched_addr: Option<(SocketAddr, SocketAddr)>,
+}
+
+/// RFC 7983 / RFC 5761 packet classification: STUN (0..=3), ZRTP (16..=19), DTLS (20..=63),
+/// and RTCP (128..=191 with PT 192..=207, disjoint from WebRTC RTP PTs 35..=63 and 80..=127)
+/// bypass the media pacer so handshakes, keepalives, and feedback are never head-of-line
+/// blocked, while all SRTP media stays strictly ordered per SSRC.
+#[inline]
+fn is_control_packet(payload: &[u8]) -> bool {
+    let Some(&b0) = payload.first() else {
+        return true;
+    };
+    match b0 {
+        0..=63 => true,
+        128..=191 => payload.get(1).is_some_and(|&pt| (192..=207).contains(&pt)),
+        _ => false,
+    }
+}
+
+/// Shard-level leaky-bucket UDP pacer shared across all viewers on a shard.
+/// Because `fanout_rtp_shard` enqueues one packet across all viewers before moving to the next
+/// packet, a single shard queue naturally interleaves viewers and bounds the aggregate burst
+/// (preventing lockstep overflows of ISP token-bucket policers).
+pub(crate) struct ShardPacer {
     queue: VecDeque<(SocketAddr, Vec<u8>)>,
     tokens: f64,
     last_refill: Instant,
     rate_bps: f64,
+    rate_initialized: bool,
     window_start: Instant,
     window_bytes: usize,
+    viewer_count: usize,
+    max_queue: usize,
+    congested: bool,
 }
 
-impl UdpPacer {
-    fn new(now: Instant) -> Self {
+impl ShardPacer {
+    pub(crate) fn new(now: Instant) -> Self {
         Self {
             queue: VecDeque::new(),
-            tokens: PACER_BURST_BYTES,
+            tokens: PACER_MIN_BURST_BYTES,
             last_refill: now,
             rate_bps: PACER_MIN_RATE_BPS,
+            rate_initialized: false,
             window_start: now,
             window_bytes: 0,
+            viewer_count: 0,
+            max_queue: PACER_MIN_QUEUE,
+            congested: false,
         }
+    }
+
+    pub(crate) fn set_viewer_count(&mut self, viewers: usize) {
+        self.max_queue = viewers
+            .saturating_mul(PACER_QUEUE_PER_VIEWER)
+            .clamp(PACER_MIN_QUEUE, PACER_MAX_QUEUE);
+        if viewers == 0 {
+            self.queue.clear();
+            self.tokens = PACER_MIN_BURST_BYTES;
+            self.rate_initialized = false;
+            self.rate_bps = PACER_MIN_RATE_BPS;
+            self.window_bytes = 0;
+            self.congested = false;
+        } else if (self.rate_initialized || self.rate_bps > PACER_MIN_RATE_BPS)
+            && self.viewer_count > 0
+            && viewers != self.viewer_count
+        {
+            let scale = viewers as f64 / self.viewer_count as f64;
+            self.rate_bps = (self.rate_bps * scale).clamp(PACER_MIN_RATE_BPS, PACER_MAX_RATE_BPS);
+        }
+        self.viewer_count = viewers;
+    }
+
+    pub(crate) fn drop_dest(&mut self, dest: SocketAddr) {
+        self.queue.retain(|(d, _)| *d != dest);
+    }
+
+    pub(crate) fn set_congested(&mut self, congested: bool) {
+        self.congested = congested;
+    }
+
+    fn effective_rate_bps(&self) -> f64 {
+        if self.congested {
+            (self.rate_bps / PACER_RATE_MULTIPLIER * 1.03)
+                .clamp(PACER_MIN_RATE_BPS, PACER_MAX_RATE_BPS)
+        } else if self.queue.len() >= (self.max_queue * 3) / 4 {
+            (self.rate_bps * 1.10).min(PACER_MAX_RATE_BPS)
+        } else {
+            self.rate_bps
+        }
+    }
+
+    /// Burst bucket scales to ~1.5ms of current pacing rate (clamped to 4–256 KB) so OS timer
+    /// granularity never starves high-bitrate shards while keeping low-rate streams well under
+    /// 16 KB ISP policers and high-rate shards under 2.5ms policers.
+    fn burst_bytes(&self) -> f64 {
+        (self.effective_rate_bps() * PACER_BURST_WINDOW_SECS)
+            .clamp(PACER_MIN_BURST_BYTES, PACER_MAX_BURST_BYTES)
     }
 
     fn refill(&mut self, now: Instant) {
@@ -141,38 +236,64 @@ impl UdpPacer {
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
         self.last_refill = now;
-        self.tokens = (self.tokens + dt * self.rate_bps).min(PACER_BURST_BYTES);
+        let cap = self.burst_bytes();
+        self.tokens = (self.tokens + dt * self.effective_rate_bps()).min(cap);
     }
 
     fn record_rate(&mut self, now: Instant, bytes: usize) {
-        self.window_bytes += bytes;
-        let elapsed = now
+        let mut elapsed = now
             .saturating_duration_since(self.window_start)
             .as_secs_f64();
-        if elapsed >= 0.5 {
+        if self.window_bytes == 0 && elapsed > 0.05 {
+            self.window_start = now;
+            elapsed = 0.0;
+        }
+        self.window_bytes += bytes;
+        // Fast cold-start lift at 50ms so high-bitrate streams don't stall behind the 2.5 Mbps
+        // floor on their initial keyframe. Factor 0.45 maps a 50ms window with 1x 6x-keyframe +
+        // 3 P-frames (~3x avg) to ~1.35x steady rate (above stream rate, below 80%-loaded uplink).
+        // After initialization, 0.35 stays below a 60fps 6x keyframe (2.67 * 0.35 = 0.93 < 1.15)
+        // so steady keyframes never spike, while large bitrate step-ups still react within 50ms.
+        if elapsed >= 0.05 && self.window_bytes >= 8_192 {
             let observed_bps = self.window_bytes as f64 / elapsed;
-            let target = (observed_bps * PACER_RATE_MULTIPLIER)
-                .clamp(PACER_MIN_RATE_BPS, PACER_MAX_RATE_BPS);
-            self.rate_bps = if target > self.rate_bps {
-                target
-            } else {
-                0.5 * self.rate_bps + 0.5 * target
-            };
+            let factor = if self.rate_initialized { 0.35 } else { 0.45 };
+            let lift = (observed_bps * factor).clamp(PACER_MIN_RATE_BPS, PACER_MAX_RATE_BPS);
+            if lift > self.rate_bps {
+                self.rate_bps = lift;
+            }
+        }
+        // Smooth 250ms EMA so single 6x keyframes are averaged across ~15 frames instead of
+        // spiking egress rate above ISP FIFO / token-bucket policer ceilings, while genuine
+        // cold starts or large bitrate step-ups (>1.5x) jump immediately to avoid queue buildup.
+        if elapsed >= PACER_RATE_WINDOW_SECS {
+            if self.window_bytes >= 8_192 {
+                let observed_bps = self.window_bytes as f64 / elapsed;
+                let target = (observed_bps * PACER_RATE_MULTIPLIER)
+                    .clamp(PACER_MIN_RATE_BPS, PACER_MAX_RATE_BPS);
+                if !self.rate_initialized || target > self.rate_bps * 1.5 {
+                    self.rate_bps = target;
+                    self.rate_initialized = true;
+                } else if target > self.rate_bps {
+                    self.rate_bps = 0.35 * target + 0.65 * self.rate_bps;
+                } else {
+                    self.rate_bps = 0.25 * target + 0.75 * self.rate_bps;
+                }
+            }
             self.window_start = now;
             self.window_bytes = 0;
         }
     }
 
-    fn send_or_enqueue(
+    fn send_or_enqueue<S: UdpTransport>(
         &mut self,
         now: Instant,
         dest: SocketAddr,
         payload: &[u8],
-        socket: &std::net::UdpSocket,
+        socket: &S,
         is_dual_stack: bool,
         counters: &ShardCounters,
     ) {
-        if payload.len() <= PACER_BYPASS_MAX_BYTES {
+        if is_control_packet(payload) {
             if let Err(e) = socket.send_to(payload, to_socket_addr(dest, is_dual_stack)) {
                 counters.record_udp_drop();
                 trace!(err = %e, "Viewer UDP send_to error");
@@ -186,25 +307,28 @@ impl UdpPacer {
         let cost = payload.len() as f64;
         if self.queue.is_empty() && self.tokens >= cost {
             self.tokens -= cost;
-            if let Err(e) = socket.send_to(payload, to_socket_addr(dest, is_dual_stack)) {
-                counters.record_udp_drop();
-                trace!(err = %e, "Viewer UDP send_to error");
+            match socket.send_to(payload, to_socket_addr(dest, is_dual_stack)) {
+                Ok(_) => counters.record_out(payload.len()),
+                Err(e) => {
+                    counters.record_udp_drop();
+                    trace!(err = %e, "Viewer UDP send_to error");
+                }
             }
             return;
         }
 
-        if self.queue.len() >= PACER_MAX_QUEUE {
-            self.queue.pop_front();
+        if self.queue.len() >= self.max_queue {
             counters.record_udp_drop();
+        } else {
+            self.queue.push_back((dest, payload.to_vec()));
         }
-        self.queue.push_back((dest, payload.to_vec()));
         self.flush(now, socket, is_dual_stack, counters);
     }
 
-    fn flush(
+    pub(crate) fn flush<S: UdpTransport>(
         &mut self,
         now: Instant,
-        socket: &std::net::UdpSocket,
+        socket: &S,
         is_dual_stack: bool,
         counters: &ShardCounters,
     ) {
@@ -219,17 +343,20 @@ impl UdpPacer {
             }
             self.tokens -= cost;
             let (dest, data) = self.queue.pop_front().unwrap();
-            if let Err(e) = socket.send_to(&data, to_socket_addr(dest, is_dual_stack)) {
-                counters.record_udp_drop();
-                trace!(err = %e, "Viewer UDP send_to error");
+            match socket.send_to(&data, to_socket_addr(dest, is_dual_stack)) {
+                Ok(_) => counters.record_out(data.len()),
+                Err(e) => {
+                    counters.record_udp_drop();
+                    trace!(err = %e, "Viewer UDP send_to error");
+                }
             }
         }
     }
 
-    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
         let (_, data) = self.queue.front()?;
         let deficit = (data.len() as f64 - self.tokens).max(0.0);
-        Some(now + Duration::from_secs_f64(deficit / self.rate_bps))
+        Some(now + Duration::from_secs_f64(deficit / self.effective_rate_bps()))
     }
 }
 
@@ -702,15 +829,11 @@ pub async fn run(
     let mut metrics = RelayMetrics::new(Instant::now());
     let mut udp_buf = vec![0u8; 2048];
     let mut next_session_seq: u64 = 1;
-    let mut pli_retry_at: Option<Instant> = None;
     let pli_cooldown = PLI_COOLDOWN;
 
     loop {
         let now = Instant::now();
-        let mut next_deadline = compute_ingest_deadline(now, ingest.as_ref(), metrics.last_tick);
-        if let Some(t) = pli_retry_at {
-            next_deadline = next_deadline.min(t);
-        }
+        let next_deadline = compute_ingest_deadline(now, ingest.as_ref(), metrics.last_tick);
         let sleep_dur = next_deadline
             .saturating_duration_since(now)
             .min(Duration::from_secs(1));
@@ -792,14 +915,16 @@ pub async fn run(
 
             Some(()) = pli_rx.recv() => {
                 while pli_rx.try_recv().is_ok() {}
-                // A newly connected viewer needs an immediate keyframe regardless of cooldown,
-                // plus a second forced PLI shortly after in case the first was lost.
+                // Newly connected viewers use a shorter cooldown so first-join gets a prompt
+                // keyframe without letting simultaneous join bursts flood the encoder.
                 let force = shards
                     .iter()
                     .fold(false, |acc, s| s.counters.force_pli.swap(false, Ordering::Relaxed) | acc);
-                if force {
-                    pli_retry_at = Some(Instant::now() + PLI_CONNECT_RETRY);
-                }
+                let cooldown = if force {
+                    PLI_CONNECT_COOLDOWN
+                } else {
+                    pli_cooldown
+                };
                 if let Some(ing) = ingest.as_mut() {
                     request_ingest_keyframe(
                         ing,
@@ -808,7 +933,7 @@ pub async fn run(
                         ingest_bound.is_dual_stack,
                         &mut metrics,
                         &signal_tx,
-                        (!force).then_some(pli_cooldown),
+                        Some(cooldown),
                     );
                 }
             }
@@ -875,20 +1000,6 @@ pub async fn run(
         // Run ingest timers and 1s metrics tick outside `select!` so continuous UDP traffic
         // under `biased` cannot starve timeouts or metrics snapshots.
         let now = Instant::now();
-        if pli_retry_at.is_some_and(|t| now >= t) {
-            pli_retry_at = None;
-            if let Some(ing) = ingest.as_mut() {
-                request_ingest_keyframe(
-                    ing,
-                    &shards,
-                    &socket,
-                    ingest_bound.is_dual_stack,
-                    &mut metrics,
-                    &signal_tx,
-                    None,
-                );
-            }
-        }
         if now >= next_deadline {
             let mut ingest_dead = false;
             if let Some(ing) = ingest.as_mut() {
@@ -1485,8 +1596,9 @@ fn run_egress_shard(
     pli_tx: mpsc::Sender<()>,
     dtls_cert: Option<DtlsCert>,
 ) {
-    let mut viewers: HashMap<String, ViewerSession> = HashMap::new();
+    let mut viewers: BTreeMap<String, ViewerSession> = BTreeMap::new();
     let mut addr_to_viewer: HashMap<SocketAddr, String> = HashMap::new();
+    let mut pacer = ShardPacer::new(Instant::now());
     let mut udp_buf = vec![0u8; 2048];
     let mut congested = false;
 
@@ -1500,6 +1612,7 @@ fn run_egress_shard(
                         msg,
                         &mut viewers,
                         &mut addr_to_viewer,
+                        &mut pacer,
                         &mut congested,
                         &socket,
                         &mut bound,
@@ -1517,6 +1630,7 @@ fn run_egress_shard(
                                     m,
                                     &mut viewers,
                                     &mut addr_to_viewer,
+                                    &mut pacer,
                                     &mut congested,
                                     &socket,
                                     &mut bound,
@@ -1536,7 +1650,7 @@ fn run_egress_shard(
             }
         } else {
             let now = Instant::now();
-            let deadline = compute_shard_deadline(now, &viewers);
+            let deadline = compute_shard_deadline(now, &viewers, &pacer);
             let wait = deadline
                 .saturating_duration_since(now)
                 .min(SHARD_UDP_POLL_CAP);
@@ -1548,6 +1662,7 @@ fn run_egress_shard(
                         msg,
                         &mut viewers,
                         &mut addr_to_viewer,
+                        &mut pacer,
                         &mut congested,
                         &socket,
                         &mut bound,
@@ -1565,6 +1680,7 @@ fn run_egress_shard(
                                     m,
                                     &mut viewers,
                                     &mut addr_to_viewer,
+                                    &mut pacer,
                                     &mut congested,
                                     &socket,
                                     &mut bound,
@@ -1591,11 +1707,13 @@ fn run_egress_shard(
 
         // Drain incoming viewer STUN/DTLS/RTCP/NACK packets directly on this shard's socket.
         drain_shard_udp(
+            Instant::now(),
             &socket,
             &mut udp_buf,
             &bound,
             &mut viewers,
             &mut addr_to_viewer,
+            &mut pacer,
             &counters,
             &pli_tx,
         );
@@ -1606,6 +1724,7 @@ fn run_egress_shard(
             Instant::now(),
             &mut viewers,
             &mut addr_to_viewer,
+            &mut pacer,
             &socket,
             bound.is_dual_stack,
             &counters,
@@ -1614,11 +1733,13 @@ fn run_egress_shard(
     }
 }
 
-fn tick_and_reap_viewers(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tick_and_reap_viewers<S: UdpTransport>(
     now: Instant,
-    viewers: &mut HashMap<String, ViewerSession>,
+    viewers: &mut BTreeMap<String, ViewerSession>,
     addr_to_viewer: &mut HashMap<SocketAddr, String>,
-    socket: &std::net::UdpSocket,
+    pacer: &mut ShardPacer,
+    socket: &S,
     is_dual_stack: bool,
     counters: &ShardCounters,
     pli_tx: &mpsc::Sender<()>,
@@ -1627,17 +1748,16 @@ fn tick_and_reap_viewers(
     let mut want_pli = false;
     let mut stats_dirty = false;
 
+    pacer.flush(now, socket, is_dual_stack, counters);
+
     for (id, v) in viewers.iter_mut() {
-        if v.rtc.is_alive() {
-            v.pacer.flush(now, socket, is_dual_stack, counters);
-            if now >= v.next_timeout {
-                if let Err(e) = v.rtc.handle_input(Input::Timeout(now)) {
-                    debug!(viewer = %id, err = %e, "Viewer timeout error");
-                }
-                let (pli, dirty) = drain_viewer(v, socket, is_dual_stack, counters);
-                want_pli |= pli;
-                stats_dirty |= dirty;
+        if v.rtc.is_alive() && now >= v.next_timeout {
+            if let Err(e) = v.rtc.handle_input(Input::Timeout(now)) {
+                debug!(viewer = %id, err = %e, "Viewer timeout error");
             }
+            let (pli, dirty) = drain_viewer(now, v, pacer, socket, is_dual_stack, counters);
+            want_pli |= pli;
+            stats_dirty |= dirty;
         }
 
         if !v.rtc.is_alive() {
@@ -1653,6 +1773,11 @@ fn tick_and_reap_viewers(
             if let Some(mut v) = viewers.remove(&id) {
                 if let Some(addr) = v.remote_addr {
                     remove_addr_mapping(addr_to_viewer, addr, &id);
+                    pacer.drop_dest(addr);
+                }
+                if let Some((orig, latched)) = v.latched_addr {
+                    pacer.drop_dest(orig);
+                    pacer.drop_dest(latched);
                 }
                 if v.rtc.is_alive() {
                     close_viewer(&mut v, socket, is_dual_stack);
@@ -1665,9 +1790,9 @@ fn tick_and_reap_viewers(
             }
         }
         counters.viewers.fetch_sub(removed, Ordering::Relaxed);
-        sync_shard_stats(viewers, counters);
+        sync_shard_stats(viewers, pacer, counters);
     } else if stats_dirty {
-        sync_shard_stats(viewers, counters);
+        sync_shard_stats(viewers, pacer, counters);
     }
 
     if want_pli {
@@ -1689,12 +1814,14 @@ fn remove_addr_mapping(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn drain_shard_udp(
-    socket: &std::net::UdpSocket,
+pub(crate) fn drain_shard_udp<S: UdpTransport>(
+    now: Instant,
+    socket: &S,
     udp_buf: &mut [u8],
     bound: &BoundCandidates,
-    viewers: &mut HashMap<String, ViewerSession>,
+    viewers: &mut BTreeMap<String, ViewerSession>,
     addr_to_viewer: &mut HashMap<SocketAddr, String>,
+    pacer: &mut ShardPacer,
     counters: &ShardCounters,
     pli_tx: &mpsc::Sender<()>,
 ) {
@@ -1717,20 +1844,39 @@ fn drain_shard_udp(
         let Ok(receive) = Receive::new(Protocol::Udp, source, dest, &udp_buf[..n]) else {
             continue;
         };
-        let input = Input::Receive(Instant::now(), receive);
+        let input = Input::Receive(now, receive);
 
-        // Fast O(1) dispatch for known viewer SocketAddrs.
+        // Fast O(1) dispatch for known viewer SocketAddrs (including symmetric translation for
+        // NAT-rebound viewers whose str0m ICE pair still references the original remote address).
         if let Some(vid) = addr_to_viewer.get(&source)
             && let Some(v) = viewers.get_mut(vid)
-            && v.rtc.accepts(&input)
         {
-            if let Err(e) = v.rtc.handle_input(input) {
-                debug!(viewer = %vid, err = %e, "Viewer handle_input error");
+            if v.rtc.accepts(&input) {
+                if let Err(e) = v.rtc.handle_input(input) {
+                    debug!(viewer = %vid, err = %e, "Viewer handle_input error");
+                }
+                let (pli, dirty) =
+                    drain_viewer(now, v, pacer, socket, bound.is_dual_stack, counters);
+                want_pli |= pli;
+                stats_dirty |= dirty;
+                continue;
             }
-            let (pli, dirty) = drain_viewer(v, socket, bound.is_dual_stack, counters);
-            want_pli |= pli;
-            stats_dirty |= dirty;
-            continue;
+            if let Some((orig, latched)) = v.latched_addr
+                && latched == source
+                && let Ok(r) = Receive::new(Protocol::Udp, orig, dest, &udp_buf[..n])
+            {
+                let latched_input = Input::Receive(now, r);
+                if v.rtc.accepts(&latched_input) {
+                    if let Err(e) = v.rtc.handle_input(latched_input) {
+                        debug!(viewer = %vid, err = %e, "Viewer handle_input error");
+                    }
+                    let (pli, dirty) =
+                        drain_viewer(now, v, pacer, socket, bound.is_dual_stack, counters);
+                    want_pli |= pli;
+                    stats_dirty |= dirty;
+                    continue;
+                }
+            }
         }
 
         // Initial STUN/ICE binding or NAT rebind: scan this shard's viewers and cache the mapping.
@@ -1743,19 +1889,26 @@ fn drain_shard_udp(
         {
             if let Some(old) = v.remote_addr.replace(source) {
                 remove_addr_mapping(addr_to_viewer, old, &vid);
+                if v.connected && old != source {
+                    let orig = v.latched_addr.map(|(o, _)| o).unwrap_or(old);
+                    v.latched_addr = Some((orig, source));
+                    pacer.drop_dest(old);
+                    want_pli = true;
+                    debug!(viewer = %vid, old = %old, new = %source, "Viewer NAT rebind latched");
+                }
             }
             addr_to_viewer.insert(source, vid.clone());
             if let Err(e) = v.rtc.handle_input(input) {
                 debug!(viewer = %vid, err = %e, "Viewer handle_input error");
             }
-            let (pli, dirty) = drain_viewer(v, socket, bound.is_dual_stack, counters);
+            let (pli, dirty) = drain_viewer(now, v, pacer, socket, bound.is_dual_stack, counters);
             want_pli |= pli;
             stats_dirty |= dirty;
         }
     }
 
     if stats_dirty {
-        sync_shard_stats(viewers, counters);
+        sync_shard_stats(viewers, pacer, counters);
     }
     if want_pli {
         let _ = pli_tx.try_send(());
@@ -1766,8 +1919,9 @@ fn drain_shard_udp(
 fn handle_shard_msg(
     shard_id: usize,
     msg: ShardMsg,
-    viewers: &mut HashMap<String, ViewerSession>,
+    viewers: &mut BTreeMap<String, ViewerSession>,
     addr_to_viewer: &mut HashMap<SocketAddr, String>,
+    pacer: &mut ShardPacer,
     congested: &mut bool,
     socket: &std::net::UdpSocket,
     bound: &mut BoundCandidates,
@@ -1778,8 +1932,10 @@ fn handle_shard_msg(
     match msg {
         ShardMsg::Rtp(pkt) => {
             fanout_rtp_shard(
+                Instant::now(),
                 &pkt,
                 viewers,
+                pacer,
                 *congested,
                 socket,
                 bound.is_dual_stack,
@@ -1805,11 +1961,13 @@ fn handle_shard_msg(
                 refresh_srflx_on_idle(socket, bound, Duration::from_millis(800));
             }
             let res = build_viewer_session(
+                Instant::now(),
                 viewer_id.clone(),
                 sdp,
                 video_spec,
                 bound,
                 dtls_cert,
+                pacer,
                 socket,
                 counters,
             );
@@ -1818,11 +1976,16 @@ fn handle_shard_msg(
                     if let Some(mut old) = viewers.insert(viewer_id.clone(), viewer) {
                         if let Some(addr) = old.remote_addr {
                             remove_addr_mapping(addr_to_viewer, addr, &old.id);
+                            pacer.drop_dest(addr);
+                        }
+                        if let Some((orig, latched)) = old.latched_addr {
+                            pacer.drop_dest(orig);
+                            pacer.drop_dest(latched);
                         }
                         close_viewer(&mut old, socket, bound.is_dual_stack);
                         // Undo extra pre-increment when replacing an existing viewer_id.
                         counters.viewers.fetch_sub(1, Ordering::Relaxed);
-                        sync_shard_stats(viewers, counters);
+                        sync_shard_stats(viewers, pacer, counters);
                     }
                     debug!(
                         viewer = %viewer_id,
@@ -1841,38 +2004,16 @@ fn handle_shard_msg(
         }
         ShardMsg::SetCongested(new_congested) => {
             *congested = new_congested;
-            let ratio_cap = if new_congested {
-                Some(RTX_CONGESTED_RATIO_CAP)
-            } else {
-                Some(RTX_RATIO_CAP)
-            };
-            let mut want_pli = false;
-            let mut stats_dirty = false;
-            for v in viewers.values_mut() {
-                if v.rtx_enabled
-                    && let Some(mid) = v.video_mid
-                    && let Some(tx) = v.rtc.direct_api().stream_tx_by_mid(mid, None)
-                {
-                    tx.set_rtx_cache(RTX_CACHE_PACKETS, RTX_CACHE_AGE, ratio_cap);
-                }
-                let (pli, dirty) = drain_viewer(v, socket, bound.is_dual_stack, counters);
-                want_pli |= pli;
-                stats_dirty |= dirty;
-            }
-            if stats_dirty {
-                sync_shard_stats(viewers, counters);
-            }
-            if want_pli {
-                let _ = pli_tx.try_send(());
-            }
+            pacer.set_congested(new_congested);
             true
         }
         ShardMsg::ClearViewers => {
             let removed = viewers.len();
-            for (_, mut v) in viewers.drain() {
+            for (_, mut v) in std::mem::take(viewers) {
                 close_viewer(&mut v, socket, bound.is_dual_stack);
             }
             addr_to_viewer.clear();
+            pacer.set_viewer_count(0);
             if removed > 0 {
                 counters.viewers.fetch_sub(removed, Ordering::Relaxed);
             }
@@ -1882,7 +2023,7 @@ fn handle_shard_msg(
             true
         }
         ShardMsg::Shutdown => {
-            for (_, mut v) in viewers.drain() {
+            for (_, mut v) in std::mem::take(viewers) {
                 close_viewer(&mut v, socket, bound.is_dual_stack);
             }
             addr_to_viewer.clear();
@@ -1892,17 +2033,19 @@ fn handle_shard_msg(
     }
 }
 
-fn build_viewer_session(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_viewer_session<S: UdpTransport>(
+    now: Instant,
     viewer_id: String,
     sdp: String,
     video_spec: Option<(Codec, FormatParams)>,
     bound: &BoundCandidates,
     dtls_cert: Option<&DtlsCert>,
-    socket: &std::net::UdpSocket,
+    pacer: &mut ShardPacer,
+    socket: &S,
     counters: &ShardCounters,
 ) -> Result<(ViewerSession, String), String> {
     let offer = SdpOffer::from_sdp_string(&sdp).map_err(|e| format!("Invalid viewer SDP: {e}"))?;
-    let now = Instant::now();
 
     let mut rtc_cfg = RtcConfig::new()
         .set_rtp_mode(true)
@@ -1993,26 +2136,36 @@ fn build_viewer_session(
         min_rtt: None,
         last_loss: None,
         rtx_enabled: bound.rtx_enabled,
-        pacer: UdpPacer::new(now),
+        latched_addr: None,
     };
 
     let _ = viewer.rtc.handle_input(Input::Timeout(now));
-    let _ = drain_viewer(&mut viewer, socket, bound.is_dual_stack, counters);
+    let _ = drain_viewer(
+        now,
+        &mut viewer,
+        pacer,
+        socket,
+        bound.is_dual_stack,
+        counters,
+    );
 
     Ok((viewer, answer_sdp))
 }
 
-fn fanout_rtp_shard(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fanout_rtp_shard<S: UdpTransport>(
+    now: Instant,
     pkt: &SharedRtp,
-    viewers: &mut HashMap<String, ViewerSession>,
+    viewers: &mut BTreeMap<String, ViewerSession>,
+    pacer: &mut ShardPacer,
     congested: bool,
-    socket: &std::net::UdpSocket,
+    socket: &S,
     is_dual_stack: bool,
     counters: &ShardCounters,
     pli_tx: &mpsc::Sender<()>,
 ) {
+    pacer.set_congested(congested);
     let nackable = pkt.is_video;
-    let payload_len = pkt.payload.len();
     let mut want_pli = false;
     let mut stats_dirty = false;
 
@@ -2034,12 +2187,7 @@ fn fanout_rtp_shard(
 
         if let Some(stream_tx) = v.rtc.direct_api().stream_tx_by_mid(mid, None) {
             if pkt.is_video && v.rtx_enabled && !v.rtx_configured {
-                let ratio_cap = if congested {
-                    Some(RTX_CONGESTED_RATIO_CAP)
-                } else {
-                    Some(RTX_RATIO_CAP)
-                };
-                stream_tx.set_rtx_cache(RTX_CACHE_PACKETS, RTX_CACHE_AGE, ratio_cap);
+                stream_tx.set_rtx_cache(RTX_CACHE_PACKETS, RTX_CACHE_AGE, Some(RTX_RATIO_CAP));
                 v.rtx_configured = true;
             }
 
@@ -2055,17 +2203,19 @@ fn fanout_rtp_shard(
             .nackable(nackable);
 
             stream_tx.write_rtp(write);
-            counters.record_out(payload_len);
+            // Timestamp the queued RTP packet inside str0m's SendQueue so drain_viewer emits it
+            // immediately, preserving per-packet viewer interleaving through ShardPacer.
+            let _ = v.rtc.handle_input(Input::Timeout(now));
         }
 
         // Single-mutation invariant: drain immediately after write_rtp.
-        let (pli, dirty) = drain_viewer(v, socket, is_dual_stack, counters);
+        let (pli, dirty) = drain_viewer(now, v, pacer, socket, is_dual_stack, counters);
         want_pli |= pli;
         stats_dirty |= dirty;
     }
 
     if stats_dirty {
-        sync_shard_stats(viewers, counters);
+        sync_shard_stats(viewers, pacer, counters);
     }
     if want_pli {
         let _ = pli_tx.try_send(());
@@ -2074,9 +2224,11 @@ fn fanout_rtp_shard(
 
 /// Drains a viewer's `Rtc` output queue.
 /// Returns `(want_pli, stats_or_conn_changed)`.
-fn drain_viewer(
+pub(crate) fn drain_viewer<S: UdpTransport>(
+    now: Instant,
     v: &mut ViewerSession,
-    socket: &std::net::UdpSocket,
+    pacer: &mut ShardPacer,
+    socket: &S,
     is_dual_stack: bool,
     counters: &ShardCounters,
 ) -> (bool, bool) {
@@ -2090,14 +2242,11 @@ fn drain_viewer(
                 break;
             }
             Ok(Output::Transmit(t)) => {
-                v.pacer.send_or_enqueue(
-                    Instant::now(),
-                    t.destination,
-                    &t.contents,
-                    socket,
-                    is_dual_stack,
-                    counters,
-                );
+                let dest = match v.latched_addr {
+                    Some((orig, new_addr)) if t.destination == orig => new_addr,
+                    _ => t.destination,
+                };
+                pacer.send_or_enqueue(now, dest, &t.contents, socket, is_dual_stack, counters);
             }
             Ok(Output::Event(ev)) => match ev {
                 Event::Connected => {
@@ -2155,7 +2304,11 @@ fn drain_viewer(
     (want_pli, dirty)
 }
 
-fn close_viewer(v: &mut ViewerSession, socket: &std::net::UdpSocket, is_dual_stack: bool) {
+pub(crate) fn close_viewer<S: UdpTransport>(
+    v: &mut ViewerSession,
+    socket: &S,
+    is_dual_stack: bool,
+) {
     let _ = v.rtc.close();
     while let Ok(output) = v.rtc.poll_output() {
         match output {
@@ -2168,13 +2321,17 @@ fn close_viewer(v: &mut ViewerSession, socket: &std::net::UdpSocket, is_dual_sta
     }
 }
 
-fn compute_shard_deadline(now: Instant, viewers: &HashMap<String, ViewerSession>) -> Instant {
+pub(crate) fn compute_shard_deadline(
+    now: Instant,
+    viewers: &BTreeMap<String, ViewerSession>,
+    pacer: &ShardPacer,
+) -> Instant {
     let mut earliest = now + Duration::from_millis(50);
+    if let Some(pacer_due) = pacer.next_deadline(now) {
+        earliest = earliest.min(pacer_due);
+    }
     for v in viewers.values() {
         earliest = earliest.min(v.next_timeout);
-        if let Some(pacer_due) = v.pacer.next_deadline(now) {
-            earliest = earliest.min(pacer_due);
-        }
         if !v.connected {
             earliest = earliest.min(v.created_at + VIEWER_HANDSHAKE_TIMEOUT);
         }
@@ -2182,7 +2339,11 @@ fn compute_shard_deadline(now: Instant, viewers: &HashMap<String, ViewerSession>
     earliest
 }
 
-fn sync_shard_stats(viewers: &HashMap<String, ViewerSession>, counters: &ShardCounters) {
+pub(crate) fn sync_shard_stats(
+    viewers: &BTreeMap<String, ViewerSession>,
+    pacer: &mut ShardPacer,
+    counters: &ShardCounters,
+) {
     let connected = viewers
         .values()
         .filter(|v| v.connected && v.rtc.is_alive())
@@ -2196,6 +2357,7 @@ fn sync_shard_stats(viewers: &HashMap<String, ViewerSession>, counters: &ShardCo
     let congested = live()
         .filter(|v| is_viewer_congested(v.last_rtt, v.min_rtt, v.last_loss))
         .count();
+    pacer.set_viewer_count(connected);
     counters
         .connected_viewers
         .store(connected, Ordering::Relaxed);
@@ -2400,11 +2562,13 @@ mod tests {
         );
 
         let (viewer, answer) = build_viewer_session(
+            Instant::now(),
             "v-av1".to_string(),
             offer,
             Some((Codec::Av1, FormatParams::default())),
             &bound,
             None,
+            &mut ShardPacer::new(Instant::now()),
             &sock,
             &counters,
         )
@@ -2446,11 +2610,13 @@ mod tests {
         );
 
         let (viewer, answer) = build_viewer_session(
+            Instant::now(),
             "v-h264-high".to_string(),
             dual_offer,
             Some((Codec::H264, high_pm1)),
             &bound,
             None,
+            &mut ShardPacer::new(Instant::now()),
             &sock,
             &counters,
         )
@@ -2478,11 +2644,13 @@ mod tests {
         );
 
         let err = build_viewer_session(
+            Instant::now(),
             "v-h264-mismatch".to_string(),
             baseline_only,
             Some((Codec::H264, high_pm1)),
             &bound,
             None,
+            &mut ShardPacer::new(Instant::now()),
             &sock,
             &counters,
         )
@@ -2508,11 +2676,13 @@ mod tests {
         );
 
         let err = build_viewer_session(
+            Instant::now(),
             "v-h265".to_string(),
             offer,
             Some((Codec::H265, FormatParams::default())),
             &bound,
             None,
+            &mut ShardPacer::new(Instant::now()),
             &sock,
             &counters,
         )
@@ -2541,11 +2711,13 @@ mod tests {
 
         let before = Instant::now();
         let (viewer, _) = build_viewer_session(
+            Instant::now(),
             "v-ice".to_string(),
             offer,
             Some((Codec::Vp8, FormatParams::default())),
             &bound,
             None,
+            &mut ShardPacer::new(Instant::now()),
             &sock,
             &counters,
         )
@@ -2576,12 +2748,15 @@ mod tests {
              a=rtpmap:120 VP8/90000\r\n",
         );
 
+        let mut pacer = ShardPacer::new(Instant::now());
         let (mut viewer, _) = build_viewer_session(
+            Instant::now(),
             "v-dead".to_string(),
             offer,
             Some((Codec::Vp8, FormatParams::default())),
             &bound,
             None,
+            &mut pacer,
             &sock,
             &counters,
         )
@@ -2596,7 +2771,7 @@ mod tests {
         counters.viewers.store(1, Ordering::Relaxed);
         counters.connected_viewers.store(1, Ordering::Relaxed);
 
-        let mut viewers = HashMap::new();
+        let mut viewers = BTreeMap::new();
         viewers.insert("v-dead".to_string(), viewer);
         let mut addr_to_viewer = HashMap::new();
         // Simulate a newer viewer already owning the same SocketAddr.
@@ -2611,7 +2786,17 @@ mod tests {
             payload: Arc::from([1u8, 2, 3, 4]),
         };
 
-        fanout_rtp_shard(&pkt, &mut viewers, false, &sock, false, &counters, &pli_tx);
+        fanout_rtp_shard(
+            Instant::now(),
+            &pkt,
+            &mut viewers,
+            &mut pacer,
+            false,
+            &sock,
+            false,
+            &counters,
+            &pli_tx,
+        );
         let (out_bytes, out_pkts, ..) = counters.take_interval();
         assert_eq!(out_bytes, 0, "closed viewer must not receive RTP fanout");
         assert_eq!(out_pkts, 0);
@@ -2620,6 +2805,7 @@ mod tests {
             Instant::now(),
             &mut viewers,
             &mut addr_to_viewer,
+            &mut pacer,
             &sock,
             false,
             &counters,
@@ -2659,12 +2845,15 @@ mod tests {
         let (offer, pending) = change.apply().unwrap();
 
         let counters = ShardCounters::new();
+        let mut pacer = ShardPacer::new(Instant::now());
         let (viewer, answer_sdp) = build_viewer_session(
+            Instant::now(),
             "v-burst".to_string(),
             offer.to_sdp_string(),
             Some((Codec::H264, FormatParams::default())),
             &bound,
             None,
+            &mut pacer,
             &sender_sock,
             &counters,
         )
@@ -2673,7 +2862,7 @@ mod tests {
         let answer = str0m::change::SdpAnswer::from_sdp_string(&answer_sdp).unwrap();
         client.sdp_api().accept_answer(pending, answer).unwrap();
 
-        let mut viewers = HashMap::new();
+        let mut viewers = BTreeMap::new();
         viewers.insert("v-burst".to_string(), viewer);
         let mut addr_to_viewer = HashMap::new();
         let (pli_tx, _pli_rx) = mpsc::channel(16);
@@ -2700,11 +2889,13 @@ mod tests {
                 }
             }
             drain_shard_udp(
+                Instant::now(),
                 &sender_sock,
                 &mut s_buf,
                 &bound,
                 &mut viewers,
                 &mut addr_to_viewer,
+                &mut pacer,
                 &counters,
                 &pli_tx,
             );
@@ -2712,6 +2903,7 @@ mod tests {
                 Instant::now(),
                 &mut viewers,
                 &mut addr_to_viewer,
+                &mut pacer,
                 &sender_sock,
                 false,
                 &counters,
@@ -2735,7 +2927,7 @@ mod tests {
             |label: &str,
              keyframe_bytes: usize,
              pframe_bytes: usize,
-             viewers: &mut HashMap<String, ViewerSession>| {
+             viewers: &mut BTreeMap<String, ViewerSession>| {
                 let stop = Arc::new(AtomicBool::new(false));
                 let stop_rx = Arc::clone(&stop);
                 let rx_sock = recv_sock.try_clone().unwrap();
@@ -2778,12 +2970,13 @@ mod tests {
                             now,
                             viewers,
                             &mut addr_to_viewer,
+                            &mut pacer,
                             &sender_sock,
                             false,
                             &counters,
                             &pli_tx,
                         );
-                        let next = compute_shard_deadline(now, viewers).min(target);
+                        let next = compute_shard_deadline(now, viewers, &pacer).min(target);
                         if let Some(wait) = next.checked_duration_since(Instant::now()) {
                             std::thread::sleep(wait.min(Duration::from_millis(1)));
                         }
@@ -2808,8 +3001,10 @@ mod tests {
                     packetizer.packetize(&frame, Instant::now(), &mut rtp_out);
                     for pkt in &rtp_out {
                         fanout_rtp_shard(
+                            Instant::now(),
                             pkt,
                             viewers,
+                            &mut pacer,
                             false,
                             &sender_sock,
                             false,
@@ -2821,6 +3016,7 @@ mod tests {
                         Instant::now(),
                         viewers,
                         &mut addr_to_viewer,
+                        &mut pacer,
                         &sender_sock,
                         false,
                         &counters,
@@ -2835,6 +3031,7 @@ mod tests {
                         Instant::now(),
                         viewers,
                         &mut addr_to_viewer,
+                        &mut pacer,
                         &sender_sock,
                         false,
                         &counters,
@@ -2921,5 +3118,62 @@ mod tests {
         measure_stream("500kbps-60fps", 8_000, 950, &mut viewers);
         // 4000 kbps @ 60fps: ~50 KB keyframe, ~7.5 KB P-frames
         measure_stream("4000kbps-60fps", 50_000, 7_500, &mut viewers);
+    }
+
+    #[test]
+    fn control_packet_demux_separates_stun_dtls_rtcp_from_srtp() {
+        // STUN (0..=3) and DTLS (20..=63) bypass the media pacer.
+        assert!(is_control_packet(&[0x00, 0x01, 0x00, 0x08]));
+        assert!(is_control_packet(&[0x16, 0xfe, 0xfd, 0x00]));
+        // RTCP SR (200), RR (201), NACK/RTPFB (205), PLI/PSFB (206) bypass.
+        assert!(is_control_packet(&[0x80, 200, 0x00, 0x06]));
+        assert!(is_control_packet(&[0x80, 201, 0x00, 0x01]));
+        assert!(is_control_packet(&[0x81, 205, 0x00, 0x03]));
+        assert!(is_control_packet(&[0x81, 206, 0x00, 0x02]));
+        // SRTP media (even tiny 80-byte Opus or P-frame tail, marker=0 or marker=1) never bypasses.
+        assert!(!is_control_packet(&[0x80, 111, 0x00, 0x01])); // Opus PT 111, M=0
+        assert!(!is_control_packet(&[0x80, 111 | 0x80, 0x00, 0x01])); // Opus PT 111, M=1 (239)
+        assert!(!is_control_packet(&[0x80, 96, 0x00, 0x01])); // Video PT 96, M=0
+        assert!(!is_control_packet(&[0x80, 96 | 0x80, 0x00, 0x01])); // Video PT 96, M=1 (224)
+        assert!(!is_control_packet(&[0x80, 127 | 0x80, 0x00, 0x01])); // H264 PT 127, M=1 (255)
+    }
+
+    #[test]
+    fn pacer_resets_on_zero_and_drops_dest() {
+        struct Sink;
+        impl UdpTransport for Sink {
+            fn send_to(&self, buf: &[u8], _addr: SocketAddr) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn recv_from(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                Err(std::io::Error::from(ErrorKind::WouldBlock))
+            }
+        }
+
+        let t0 = Instant::now();
+        let mut pacer = ShardPacer::new(t0);
+        let counters = ShardCounters::new();
+        let a1: SocketAddr = "10.0.0.1:40000".parse().unwrap();
+        let a2: SocketAddr = "10.0.0.2:40001".parse().unwrap();
+        let media = vec![0x80, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        pacer.set_viewer_count(2);
+        // Drain initial burst tokens then enqueue packets for both destinations.
+        for _ in 0..500 {
+            pacer.send_or_enqueue(t0, a1, &media, &Sink, false, &counters);
+            pacer.send_or_enqueue(t0, a2, &media, &Sink, false, &counters);
+        }
+        assert!(!pacer.queue.is_empty());
+
+        pacer.drop_dest(a1);
+        assert!(pacer.queue.iter().all(|(d, _)| *d == a2));
+        assert!(!pacer.queue.is_empty());
+
+        pacer.set_congested(true);
+        pacer.set_viewer_count(0);
+        assert!(pacer.queue.is_empty());
+        assert!(!pacer.congested);
+        assert!(!pacer.rate_initialized);
+        assert_eq!(pacer.rate_bps, PACER_MIN_RATE_BPS);
     }
 }

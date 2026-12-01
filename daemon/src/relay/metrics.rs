@@ -12,21 +12,25 @@ use tracing::{debug, info, warn};
 const CONGESTION_RTT_INCREASE: Duration = Duration::from_millis(40);
 const CONGESTION_SEVERE_RTT_INCREASE: Duration = Duration::from_millis(150);
 const CONGESTION_LOSS_THRESHOLD: f32 = 0.02;
-const CONGESTION_SEVERE_LOSS_THRESHOLD: f32 = 0.05;
+const CONGESTION_SEVERE_LOSS_THRESHOLD: f32 = 0.08;
+const CONGESTION_TRIGGER_TICKS: u8 = 2;
 const CONGESTION_RECOVERY_HOLD: Duration = Duration::from_secs(5);
 const MAX_METRICS_FILES: usize = 20;
 
 /// Evaluates whether a single viewer is experiencing congestion against its own RTT baseline.
+/// RTT thresholds scale with `min_rtt` so high-latency or jittery links (3G, Starlink, intercontinental)
+/// do not false-trigger on normal baseline jitter while low-RTT fiber keeps tight 40ms/150ms bounds.
 pub fn is_viewer_congested(
     rtt: Option<Duration>,
     min_rtt: Option<Duration>,
     loss: Option<f32>,
 ) -> bool {
     let (rtt_spiked, rtt_severe) = match (rtt, min_rtt) {
-        (Some(cur), Some(min)) => (
-            cur > min + CONGESTION_RTT_INCREASE,
-            cur > min + CONGESTION_SEVERE_RTT_INCREASE,
-        ),
+        (Some(cur), Some(min)) => {
+            let delta_thresh = CONGESTION_RTT_INCREASE.max(min / 2);
+            let severe_thresh = CONGESTION_SEVERE_RTT_INCREASE.max(min);
+            (cur > min + delta_thresh, cur > min + severe_thresh)
+        }
         _ => (false, false),
     };
     let high_loss = loss.is_some_and(|l| l > CONGESTION_LOSS_THRESHOLD);
@@ -418,6 +422,7 @@ pub struct RelayMetrics {
     last_in_kbps: f64,
 
     pub congested: bool,
+    congested_streak: u8,
     clean_since: Option<Instant>,
     pub last_tick: Instant,
 
@@ -434,6 +439,7 @@ impl RelayMetrics {
             in_pkts: 0,
             last_in_kbps: 0.0,
             congested: false,
+            congested_streak: 0,
             clean_since: None,
             last_tick: now,
             pli_sent: 0,
@@ -476,8 +482,10 @@ impl RelayMetrics {
     }
 
     /// Updates host uplink congestion state once per tick.
-    /// Requires a majority of connected viewers (>=2) to be congested so a single slow
-    /// mobile viewer cannot falsely flag host uplink saturation.
+    /// Requires a majority of connected viewers (>=2) to be congested for
+    /// `CONGESTION_TRIGGER_TICKS` consecutive ticks so a single slow viewer or
+    /// 1-tick transient blip (e.g., Starlink handoff or keyframe burst) cannot
+    /// falsely lock host uplink congestion on for 5 seconds.
     pub fn update_congestion(
         &mut self,
         now: Instant,
@@ -487,22 +495,28 @@ impl RelayMetrics {
         let is_congested_now = connected_viewers >= 2 && congested_viewers * 2 > connected_viewers;
 
         if is_congested_now {
-            self.clean_since = None;
-            if !self.congested {
-                self.congested = true;
-                return Some(true);
-            }
-        } else if self.congested {
-            if connected_viewers < 2 {
-                self.congested = false;
+            self.congested_streak = self.congested_streak.saturating_add(1);
+            if self.congested_streak >= CONGESTION_TRIGGER_TICKS {
                 self.clean_since = None;
-                return Some(false);
+                if !self.congested {
+                    self.congested = true;
+                    return Some(true);
+                }
             }
-            let clean_start = *self.clean_since.get_or_insert(now);
-            if now.duration_since(clean_start) >= CONGESTION_RECOVERY_HOLD {
-                self.congested = false;
-                self.clean_since = None;
-                return Some(false);
+        } else {
+            self.congested_streak = 0;
+            if self.congested {
+                if connected_viewers < 2 {
+                    self.congested = false;
+                    self.clean_since = None;
+                    return Some(false);
+                }
+                let clean_start = *self.clean_since.get_or_insert(now);
+                if now.duration_since(clean_start) >= CONGESTION_RECOVERY_HOLD {
+                    self.congested = false;
+                    self.clean_since = None;
+                    return Some(false);
+                }
             }
         }
         None
@@ -566,9 +580,139 @@ impl RelayMetrics {
         self.in_pkts = 0;
         self.last_in_kbps = 0.0;
         self.congested = false;
+        self.congested_streak = 0;
         self.clean_since = None;
         self.pli_sent = 0;
         self.udp_drops = 0;
         self.offers_rejected = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewer_congestion_scales_with_baseline_rtt() {
+        // Low-RTT fiber keeps tight 40ms/150ms thresholds.
+        assert!(!is_viewer_congested(
+            Some(Duration::from_millis(55)),
+            Some(Duration::from_millis(20)),
+            Some(0.03),
+        ));
+        assert!(is_viewer_congested(
+            Some(Duration::from_millis(65)),
+            Some(Duration::from_millis(20)),
+            Some(0.03),
+        ));
+
+        // High-RTT 200ms baseline tolerates 70ms jitter + 3% loss, triggers past 100ms delta.
+        assert!(!is_viewer_congested(
+            Some(Duration::from_millis(270)),
+            Some(Duration::from_millis(200)),
+            Some(0.03),
+        ));
+        assert!(is_viewer_congested(
+            Some(Duration::from_millis(310)),
+            Some(Duration::from_millis(200)),
+            Some(0.03),
+        ));
+
+        // Non-congestive 6% wireless fade does not solo-trigger; 8% severe loss does.
+        assert!(!is_viewer_congested(
+            Some(Duration::from_millis(50)),
+            Some(Duration::from_millis(50)),
+            Some(0.06),
+        ));
+        assert!(is_viewer_congested(
+            Some(Duration::from_millis(50)),
+            Some(Duration::from_millis(50)),
+            Some(0.08),
+        ));
+    }
+
+    #[test]
+    fn congestion_requires_consecutive_ticks_to_enter() {
+        let t0 = Instant::now();
+        let mut metrics = RelayMetrics::new(t0);
+
+        // Single congested tick does not lock congestion on.
+        assert_eq!(
+            metrics.update_congestion(t0 + Duration::from_secs(1), 3, 2),
+            None
+        );
+        assert!(!metrics.congested);
+
+        // Clean tick resets the streak.
+        assert_eq!(
+            metrics.update_congestion(t0 + Duration::from_secs(2), 3, 0),
+            None
+        );
+        assert!(!metrics.congested);
+
+        // Two consecutive congested ticks trigger congestion.
+        assert_eq!(
+            metrics.update_congestion(t0 + Duration::from_secs(3), 3, 2),
+            None
+        );
+        assert_eq!(
+            metrics.update_congestion(t0 + Duration::from_secs(4), 3, 2),
+            Some(true)
+        );
+        assert!(metrics.congested);
+
+        // Recovery requires full CONGESTION_RECOVERY_HOLD of clean ticks.
+        assert_eq!(
+            metrics.update_congestion(t0 + Duration::from_secs(5), 3, 0),
+            None
+        );
+        assert_eq!(
+            metrics.update_congestion(t0 + Duration::from_secs(9), 3, 0),
+            None
+        );
+        assert_eq!(
+            metrics.update_congestion(t0 + Duration::from_secs(10), 3, 0),
+            Some(false)
+        );
+        assert!(!metrics.congested);
+    }
+
+    #[test]
+    fn congestion_recovery_ignores_single_tick_spike() {
+        let t0 = Instant::now();
+        let mut metrics = RelayMetrics::new(t0);
+
+        // Enter congestion after 2 consecutive ticks.
+        assert_eq!(
+            metrics.update_congestion(t0 + Duration::from_secs(1), 3, 2),
+            None
+        );
+        assert_eq!(
+            metrics.update_congestion(t0 + Duration::from_secs(2), 3, 2),
+            Some(true)
+        );
+
+        // Begin recovery at t=3s; an isolated 1-tick burst at t=5s must not permanently reset it.
+        assert_eq!(
+            metrics.update_congestion(t0 + Duration::from_secs(3), 3, 0),
+            None
+        );
+        assert_eq!(
+            metrics.update_congestion(t0 + Duration::from_secs(4), 3, 0),
+            None
+        );
+        assert_eq!(
+            metrics.update_congestion(t0 + Duration::from_secs(5), 3, 2),
+            None
+        );
+        assert_eq!(
+            metrics.update_congestion(t0 + Duration::from_secs(6), 3, 0),
+            None
+        );
+        assert_eq!(
+            metrics.update_congestion(t0 + Duration::from_secs(8), 3, 0),
+            Some(false)
+        );
+        assert!(!metrics.congested);
     }
 }

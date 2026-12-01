@@ -157,7 +157,7 @@ impl DirectEngine {
     /// Announces stream start and initializes the RTP packetizer for the given video codec.
     pub fn start_stream(&self, video: DirectVideoConfig) -> bool {
         self.direct_tx
-            .try_send(DirectCommand::Start { video })
+            .blocking_send(DirectCommand::Start { video })
             .is_ok()
     }
 
@@ -168,7 +168,7 @@ impl DirectEngine {
 
     /// Tears down all viewer sessions and announces stream stop over signaling.
     pub fn stop_stream(&self) -> bool {
-        self.direct_tx.try_send(DirectCommand::Stop).is_ok()
+        self.direct_tx.blocking_send(DirectCommand::Stop).is_ok()
     }
 
     /// Returns the most recent 1-second metrics snapshot, or `None` when idle.
