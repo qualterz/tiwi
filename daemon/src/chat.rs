@@ -16,10 +16,10 @@ const MAX_HISTORY: usize = 50;
 const ROSTER_BATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 const DISCORD_USER_ME_URL: &str = "https://discord.com/api/v10/users/@me";
-const DISCORD_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const DISCORD_NEG_CACHE_TTL: Duration = Duration::from_secs(60);
 const DISCORD_ERR_CACHE_TTL: Duration = Duration::from_secs(10);
-const DISCORD_CACHE_MAX: usize = 256;
+const DISCORD_SESSION_MAX: usize = 1024;
+const DISCORD_NEG_CACHE_MAX: usize = 256;
 const DISCORD_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INFLIGHT_DISCORD_TOKENS: usize = 16;
 const MAX_WAITERS_PER_TOKEN: usize = 4;
@@ -98,15 +98,9 @@ struct PeerIdentity {
 }
 
 #[derive(Debug, Clone)]
-enum CachedDiscordAuth {
+enum DiscordAuthResult {
     Valid { id: String, name: String },
-    Invalid,
-}
-
-#[derive(Debug, Clone)]
-struct DiscordCacheEntry {
-    auth: CachedDiscordAuth,
-    expires_at: Instant,
+    Invalid(Duration),
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,7 +229,10 @@ struct ChatHub {
     broadcast_users: HashMap<String, String>,
     roster_dirty: bool,
     last_msg_at: HashMap<String, Instant>,
-    discord_cache: HashMap<String, DiscordCacheEntry>,
+    /// Verified Discord tokens kept in memory for the current stream session.
+    discord_sessions: HashMap<String, PeerIdentity>,
+    /// Short-lived negative cache for rejected or failed Discord token lookups.
+    discord_neg_cache: HashMap<String, Instant>,
 }
 
 impl ChatHub {
@@ -247,7 +244,8 @@ impl ChatHub {
             broadcast_users: HashMap::new(),
             roster_dirty: false,
             last_msg_at: HashMap::new(),
-            discord_cache: HashMap::new(),
+            discord_sessions: HashMap::new(),
+            discord_neg_cache: HashMap::new(),
         }
     }
 
@@ -257,6 +255,8 @@ impl ChatHub {
         self.broadcast_users.clear();
         self.roster_dirty = false;
         self.last_msg_at.clear();
+        self.discord_sessions.clear();
+        self.discord_neg_cache.clear();
     }
 
     fn has_pending_roster_delta(&self) -> bool {
@@ -351,26 +351,34 @@ impl ChatHub {
         ChatOut::Send { viewer_id, payload }
     }
 
-    fn cache_discord_auth(
-        &mut self,
-        token: String,
-        auth: CachedDiscordAuth,
-        ttl: Duration,
-        now: Instant,
-    ) {
-        if self.discord_cache.len() >= DISCORD_CACHE_MAX {
-            self.discord_cache.retain(|_, v| now < v.expires_at);
-            if self.discord_cache.len() >= DISCORD_CACHE_MAX {
-                self.discord_cache.clear();
+    fn cache_discord_auth(&mut self, token: String, result: DiscordAuthResult, now: Instant) {
+        match result {
+            DiscordAuthResult::Valid { id, name } => {
+                self.discord_neg_cache.remove(&token);
+                if self.discord_sessions.len() >= DISCORD_SESSION_MAX
+                    && !self.discord_sessions.contains_key(&token)
+                {
+                    self.discord_sessions.clear();
+                }
+                self.discord_sessions.insert(
+                    token,
+                    PeerIdentity {
+                        name_lower: name.to_ascii_lowercase(),
+                        name,
+                        discord_id: Some(id),
+                    },
+                );
+            }
+            DiscordAuthResult::Invalid(ttl) => {
+                if self.discord_neg_cache.len() >= DISCORD_NEG_CACHE_MAX {
+                    self.discord_neg_cache.retain(|_, exp| now < *exp);
+                    if self.discord_neg_cache.len() >= DISCORD_NEG_CACHE_MAX {
+                        self.discord_neg_cache.clear();
+                    }
+                }
+                self.discord_neg_cache.insert(token, now + ttl);
             }
         }
-        self.discord_cache.insert(
-            token,
-            DiscordCacheEntry {
-                auth,
-                expires_at: now + ttl,
-            },
-        );
     }
 
     fn resolve_identity(
@@ -385,22 +393,14 @@ impl ChatHub {
             if token.is_empty() || token.len() > 256 {
                 return IdentityResolution::Error("discord_auth_failed");
             }
-            if let Some(entry) = self.discord_cache.get(token) {
-                if now < entry.expires_at {
-                    return match &entry.auth {
-                        CachedDiscordAuth::Valid { id, name } => {
-                            IdentityResolution::Resolved(PeerIdentity {
-                                name_lower: name.to_ascii_lowercase(),
-                                name: name.clone(),
-                                discord_id: Some(id.clone()),
-                            })
-                        }
-                        CachedDiscordAuth::Invalid => {
-                            IdentityResolution::Error("discord_auth_failed")
-                        }
-                    };
+            if let Some(identity) = self.discord_sessions.get(token) {
+                return IdentityResolution::Resolved(identity.clone());
+            }
+            if let Some(&expires_at) = self.discord_neg_cache.get(token) {
+                if now < expires_at {
+                    return IdentityResolution::Error("discord_auth_failed");
                 }
-                self.discord_cache.remove(token);
+                self.discord_neg_cache.remove(token);
             }
             IdentityResolution::NeedsDiscordVerify(token.to_string())
         } else if let Some(guest) = guest {
@@ -560,7 +560,7 @@ impl ChatHub {
     }
 }
 
-async fn fetch_discord_user(http: &reqwest::Client, token: &str) -> (CachedDiscordAuth, Duration) {
+async fn fetch_discord_user(http: &reqwest::Client, token: &str) -> DiscordAuthResult {
     let resp = match http
         .get(DISCORD_USER_ME_URL)
         .bearer_auth(token)
@@ -570,7 +570,7 @@ async fn fetch_discord_user(http: &reqwest::Client, token: &str) -> (CachedDisco
         Ok(r) => r,
         Err(e) => {
             warn!(err = %e, "Discord token verification request failed");
-            return (CachedDiscordAuth::Invalid, DISCORD_ERR_CACHE_TTL);
+            return DiscordAuthResult::Invalid(DISCORD_ERR_CACHE_TTL);
         }
     };
 
@@ -581,29 +581,26 @@ async fn fetch_discord_user(http: &reqwest::Client, token: &str) -> (CachedDisco
         } else {
             DISCORD_ERR_CACHE_TTL
         };
-        return (CachedDiscordAuth::Invalid, ttl);
+        return DiscordAuthResult::Invalid(ttl);
     }
 
     let me: DiscordMeResponse = match resp.json().await {
         Ok(m) => m,
         Err(e) => {
             warn!(err = %e, "Failed to parse Discord /users/@me response");
-            return (CachedDiscordAuth::Invalid, DISCORD_ERR_CACHE_TTL);
+            return DiscordAuthResult::Invalid(DISCORD_ERR_CACHE_TTL);
         }
     };
 
     let username = me.username.trim().to_string();
     if username.is_empty() || me.id.is_empty() {
-        return (CachedDiscordAuth::Invalid, DISCORD_NEG_CACHE_TTL);
+        return DiscordAuthResult::Invalid(DISCORD_NEG_CACHE_TTL);
     }
 
-    (
-        CachedDiscordAuth::Valid {
-            id: me.id,
-            name: username,
-        },
-        DISCORD_CACHE_TTL,
-    )
+    DiscordAuthResult::Valid {
+        id: me.id,
+        name: username,
+    }
 }
 
 pub(crate) async fn run_chat_hub<F>(mut rx: mpsc::Receiver<ChatEvent>, mut dispatch: F)
@@ -616,7 +613,7 @@ where
         .user_agent("tiwi-chat")
         .build()
         .expect("failed to build HTTP client");
-    let (verify_tx, mut verify_rx) = mpsc::channel::<(String, CachedDiscordAuth, Duration)>(32);
+    let (verify_tx, mut verify_rx) = mpsc::channel::<(u64, String, DiscordAuthResult)>(32);
     let mut in_flight: HashMap<String, Vec<(u64, String, Vec<u8>)>> = HashMap::new();
     let mut in_flight_viewers: HashSet<String> = HashSet::new();
     let mut open_viewers: HashSet<String> = HashSet::new();
@@ -655,9 +652,10 @@ where
                                     in_flight.insert(token.clone(), vec![(generation, viewer_id, raw)]);
                                     let http = http.clone();
                                     let tx = verify_tx.clone();
+                                    let req_gen = generation;
                                     tokio::spawn(async move {
-                                        let (auth, ttl) = fetch_discord_user(&http, &token).await;
-                                        let _ = tx.send((token, auth, ttl)).await;
+                                        let result = fetch_discord_user(&http, &token).await;
+                                        let _ = tx.send((req_gen, token, result)).await;
                                     });
                                 }
                             }
@@ -679,9 +677,10 @@ where
                     flush_armed = true;
                 }
             }
-            Some((token, auth, ttl)) = verify_rx.recv() => {
-                let now = Instant::now();
-                hub.cache_discord_auth(token.clone(), auth, ttl, now);
+            Some((req_gen, token, result)) = verify_rx.recv() => {
+                if req_gen == generation {
+                    hub.cache_discord_auth(token.clone(), result, Instant::now());
+                }
                 if let Some(waiters) = in_flight.remove(&token) {
                     if let Some((_, first_viewer, _)) = waiters.first() {
                         in_flight_viewers.remove(first_viewer);
@@ -873,8 +872,7 @@ mod tests {
 
         hub.cache_discord_auth(
             "bad-token".into(),
-            CachedDiscordAuth::Invalid,
-            DISCORD_NEG_CACHE_TTL,
+            DiscordAuthResult::Invalid(DISCORD_NEG_CACHE_TTL),
             t0,
         );
 
@@ -883,6 +881,45 @@ mod tests {
             panic!("expected error");
         };
         assert!(payload.contains("\"code\":\"discord_auth_failed\""));
+    }
+
+    #[test]
+    fn discord_session_persists_until_stream_reset() {
+        let mut hub = ChatHub::new();
+        let t0 = Instant::now();
+        let dev1_msg = br#"{"type":"msg","text":"from dev1","discordToken":"tok-1"}"#;
+        let dev2_msg = br#"{"type":"msg","text":"from dev2","discordToken":"tok-2"}"#;
+
+        hub.cache_discord_auth(
+            "tok-1".into(),
+            DiscordAuthResult::Valid {
+                id: "123".into(),
+                name: "Alice".into(),
+            },
+            t0,
+        );
+        hub.cache_discord_auth(
+            "tok-2".into(),
+            DiscordAuthResult::Valid {
+                id: "123".into(),
+                name: "Alice".into(),
+            },
+            t0,
+        );
+
+        // Both devices stay valid for hours without re-verifying against Discord
+        let hours_later = t0 + Duration::from_secs(4 * 60 * 60);
+        let out1 = handle_done(&mut hub, "v1", dev1_msg, hours_later).unwrap();
+        let out2 = handle_done(&mut hub, "v2", dev2_msg, hours_later).unwrap();
+        assert!(matches!(out1, ChatOut::Broadcast(ref s) if s.contains("\"discordId\":\"123\"")));
+        assert!(matches!(out2, ChatOut::Broadcast(ref s) if s.contains("\"discordId\":\"123\"")));
+
+        // Starting a new stream session clears validated Discord sessions
+        hub.reset();
+        assert!(matches!(
+            hub.handle_message("v1".into(), dev1_msg, hours_later),
+            MessageOutcome::NeedsDiscordVerify { ref token, .. } if token == "tok-1"
+        ));
     }
 
     #[test]
