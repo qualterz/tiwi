@@ -235,6 +235,8 @@ pub struct TiwiConfig {
     pub media_port: u16,
     pub max_peers: u32,
     pub max_uplink_mbps: f64,
+    pub discord_activity: bool,
+    pub discord_app_id: *const c_char,
 }
 
 #[repr(C)]
@@ -319,6 +321,10 @@ pub unsafe extern "C" fn tiwi_engine_create(cfg: *const TiwiConfig) -> *mut Tiwi
             relay_cfg.media_port = c.media_port;
             relay_cfg.max_peers = c.max_peers as usize;
             relay_cfg.max_uplink_mbps = c.max_uplink_mbps.max(0.0);
+            relay_cfg.discord_activity = c.discord_activity;
+            if let Some(app_id) = unsafe { opt_cstr(c.discord_app_id) } {
+                relay_cfg.discord_app_id = app_id;
+            }
         }
 
         let logs_dir = relay_cfg.logs_dir.clone();
@@ -359,6 +365,17 @@ pub unsafe extern "C" fn tiwi_engine_watch_url(
         unsafe { write_cstr(eng.inner.watch_url(), out_buf, out_len) }
     }))
     .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiwi_engine_set_discord_activity(engine: *mut TiwiEngine, enabled: bool) {
+    if engine.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let eng = unsafe { &*engine };
+        eng.inner.set_discord_activity(enabled);
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -536,6 +553,8 @@ mod tests {
             media_port: 0,
             max_peers: 2,
             max_uplink_mbps: 0.0,
+            discord_activity: false,
+            discord_app_id: std::ptr::null(),
         };
 
         let engine = unsafe { tiwi_engine_create(&cfg) };

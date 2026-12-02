@@ -94,6 +94,7 @@ impl FramePacketizer {
             );
             out.push(SharedRtp {
                 is_video: false,
+                is_keyframe_start: false,
                 timestamp: ts,
                 wall_time,
                 marker: false,
@@ -118,6 +119,9 @@ impl FramePacketizer {
             VideoCodec::Av1 => packetize_av1(&frame.data, frame.is_keyframe, ts, wall_time, out),
         }
 
+        if let Some(first) = out.first_mut() {
+            first.is_keyframe_start = frame.is_keyframe;
+        }
         if let Some(last) = out.last_mut() {
             last.marker = true;
         }
@@ -309,6 +313,7 @@ fn emit_h264_nal(nal: &[u8], ts: u32, wall_time: Instant, out: &mut Vec<SharedRt
     if nal.len() <= MAX_RTP_PAYLOAD {
         out.push(SharedRtp {
             is_video: true,
+            is_keyframe_start: false,
             timestamp: ts,
             wall_time,
             marker: false,
@@ -337,6 +342,7 @@ fn emit_h264_nal(nal: &[u8], ts: u32, wall_time: Instant, out: &mut Vec<SharedRt
         buf.extend_from_slice(chunk);
         out.push(SharedRtp {
             is_video: true,
+            is_keyframe_start: false,
             timestamp: ts,
             wall_time,
             marker: false,
@@ -350,6 +356,7 @@ fn emit_h265_nal(nal: &[u8], ts: u32, wall_time: Instant, out: &mut Vec<SharedRt
     if nal.len() <= MAX_RTP_PAYLOAD {
         out.push(SharedRtp {
             is_video: true,
+            is_keyframe_start: false,
             timestamp: ts,
             wall_time,
             marker: false,
@@ -380,6 +387,7 @@ fn emit_h265_nal(nal: &[u8], ts: u32, wall_time: Instant, out: &mut Vec<SharedRt
         buf.extend_from_slice(chunk);
         out.push(SharedRtp {
             is_video: true,
+            is_keyframe_start: false,
             timestamp: ts,
             wall_time,
             marker: false,
@@ -424,6 +432,7 @@ fn packetize_av1(
             buf.extend_from_slice(chunk);
             out.push(SharedRtp {
                 is_video: true,
+                is_keyframe_start: false,
                 timestamp: ts,
                 wall_time,
                 marker: false,
@@ -562,6 +571,9 @@ mod tests {
         assert_eq!(out[0].payload[0] & 0x1F, 7);
         assert_eq!(out[1].payload[0] & 0x1F, 8);
         assert_eq!(out[2].payload[0] & 0x1F, 5);
+        assert!(out[0].is_keyframe_start);
+        assert!(!out[1].is_keyframe_start);
+        assert!(!out[2].is_keyframe_start);
         assert!(!out[0].marker);
         assert!(!out[1].marker);
         assert!(out[2].marker);

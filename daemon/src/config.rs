@@ -9,7 +9,9 @@ use clap::Args as _;
 use clap_serde_derive::ClapSerde;
 use rand::RngCore;
 use serde::Serialize;
-use tiwi_daemon::{DEFAULT_MQTT_URL, DEFAULT_STUN_SERVER, DEFAULT_VIEWER_URL};
+use tiwi_daemon::{
+    DEFAULT_DISCORD_APP_ID, DEFAULT_MQTT_URL, DEFAULT_STUN_SERVER, DEFAULT_VIEWER_URL,
+};
 use tracing::warn;
 
 use crate::cli::Cli;
@@ -143,6 +145,27 @@ pub struct Config {
     #[default(DEFAULT_STUN_SERVER.to_string())]
     #[arg(long, help_heading = "Infrastructure")]
     pub stun_server: String,
+
+    /// Share your stream watch link via Discord Activity
+    ///
+    /// When enabled, anyone who can see your Discord activity (according to your Discord privacy settings) can click Watch to join your stream.
+    ///
+    /// Values: true or false.
+    #[default(false)]
+    #[arg(
+        long,
+        env = "TIWI_DISCORD_ACTIVITY",
+        action = clap::ArgAction::Set,
+        help_heading = "Discord"
+    )]
+    pub discord_activity: bool,
+
+    /// Public Discord Application ID used for Discord Activity
+    ///
+    /// Values: numeric Discord Application ID string.
+    #[default(DEFAULT_DISCORD_APP_ID.to_string())]
+    #[arg(long, env = "TIWI_DISCORD_APP_ID", help_heading = "Discord")]
+    pub discord_app_id: String,
 
     #[arg(skip)]
     #[serde(skip)]

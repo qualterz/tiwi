@@ -56,7 +56,7 @@ bool tiwi_output_start(void *data) {
     TiwiEngine *engine = g_active_engine.load(std::memory_order_acquire);
     if (!engine) {
         blog(LOG_ERROR, "[tiwi] Cannot start output: engine not initialized");
-        obs_output_set_last_error(ctx->output, "Tiwi engine is not initialized.");
+        obs_output_set_last_error(ctx->output, "Tiwi isn't ready yet. Try restarting OBS.");
         return false;
     }
 
@@ -64,14 +64,14 @@ bool tiwi_output_start(void *data) {
         return false;
     }
     if (!obs_output_initialize_encoders(ctx->output, 0)) {
-        obs_output_set_last_error(ctx->output, "Failed to initialize encoders. Check OBS Output settings.");
+        obs_output_set_last_error(ctx->output, "Couldn't start video or audio encoder. Check Settings > Output.");
         return false;
     }
 
     obs_encoder_t *venc = obs_output_get_video_encoder(ctx->output);
     if (!venc) {
         blog(LOG_ERROR, "[tiwi] No video encoder attached");
-        obs_output_set_last_error(ctx->output, "No video encoder attached.");
+        obs_output_set_last_error(ctx->output, "No video encoder selected. Check Settings > Output.");
         return false;
     }
 
@@ -80,7 +80,7 @@ bool tiwi_output_start(void *data) {
     if (!map_video_codec(codec_str, &codec)) {
         blog(LOG_ERROR, "[tiwi] Unsupported video codec for WebRTC: %s", codec_str ? codec_str : "(null)");
         const std::string err = std::string("Unsupported video codec '") +
-            (codec_str ? codec_str : "unknown") + "'. Use H.264, HEVC, or AV1.";
+            (codec_str ? codec_str : "unknown") + "'. Switch to H.264, HEVC, or AV1 in Settings > Output.";
         obs_output_set_last_error(ctx->output, err.c_str());
         return false;
     }
@@ -91,7 +91,7 @@ bool tiwi_output_start(void *data) {
 
     if (!tiwi_engine_start_stream(engine, codec, extra_data, extra_size)) {
         blog(LOG_ERROR, "[tiwi] Failed to start Tiwi relay stream");
-        obs_output_set_last_error(ctx->output, "Failed to start Tiwi relay.");
+        obs_output_set_last_error(ctx->output, "Couldn't start stream. Check your network and try again.");
         return false;
     }
 

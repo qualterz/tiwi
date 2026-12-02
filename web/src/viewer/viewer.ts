@@ -2,9 +2,9 @@ import mqtt from "mqtt";
 
 export type ViewerState =
   | "invalid"
-  | "paused"
   | "waiting"
   | "connecting"
+  | "buffering"
   | "live"
   | "disconnected"
   | "no-internet"
@@ -23,6 +23,7 @@ const isStandby = (s: ViewerState | null): s is StandbyState =>
   s === "stream-error";
 
 const MQTT_URL = "wss://broker.emqx.io:8084/mqtt";
+const VIEWER_ID_STORAGE_KEY = "tiwi:viewer-id";
 const METRICS_INTERVAL_MS = 5000;
 const ICE_GATHER_TIMEOUT_MS = 5000;
 const OFFER_TIMEOUT_MS = 10_000;
@@ -47,6 +48,18 @@ const fromBase64Url = (str: string) => {
   return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
 };
 
+const getOrCreateViewerId = (): string => {
+  try {
+    const existing = localStorage.getItem(VIEWER_ID_STORAGE_KEY);
+    if (existing) return existing;
+    const id = crypto.randomUUID();
+    localStorage.setItem(VIEWER_ID_STORAGE_KEY, id);
+    return id;
+  } catch {
+    return crypto.randomUUID();
+  }
+};
+
 type PrevRtp = {
   ts: number;
   bytes: number;
@@ -63,15 +76,57 @@ type PrevRtp = {
   playoutSamples: number;
 };
 
+export type ChatMessage = {
+  id: number;
+  name: string;
+  discordId?: string;
+  text: string;
+  ts: number;
+};
+
+export type ChatErrorCode =
+  | "invalid_name"
+  | "name_taken"
+  | "rate_limited"
+  | "message_too_long"
+  | "too_many_lines"
+  | "empty_message"
+  | "discord_auth_failed";
+
+export type StreamStats = {
+  viewers: number;
+  startedAtMs: number | null;
+};
+
+export type ViewerCallbacks = {
+  onOpen?: (open: boolean) => void;
+  onHistory?: (messages: ChatMessage[]) => void;
+  onMessage?: (msg: ChatMessage) => void;
+  onUsers?: (users: string[]) => void;
+  onUsersDelta?: (joined: string[], left: string[]) => void;
+  onError?: (code: ChatErrorCode, retryAfterMs?: number) => void;
+  onStats?: (stats: StreamStats | null) => void;
+};
+
 export type ViewerController = {
   play: () => void;
   pause: () => void;
+  sendChat: (payload: {
+    text: string;
+    guest?: string;
+    discordToken?: string;
+  }) => boolean;
+  identifyChat: (
+    payload: { guest?: string; discordToken?: string } | null,
+  ) => boolean;
   destroy: () => void;
 };
 
 export function startViewer(
   videoEl: HTMLVideoElement,
   setState: (state: ViewerState) => void,
+  setPaused: (paused: boolean) => void,
+  callbacks?: ViewerCallbacks,
 ): ViewerController {
   const onHashChange = () => location.reload();
   const onVideoError = () =>
@@ -87,6 +142,8 @@ export function startViewer(
     return {
       play: () => {},
       pause: () => {},
+      sendChat: () => false,
+      identifyChat: () => false,
       destroy: () => {
         window.removeEventListener("hashchange", onHashChange);
         videoEl.removeEventListener("error", onVideoError);
@@ -94,10 +151,15 @@ export function startViewer(
     };
   }
 
+  const viewerId = getOrCreateViewerId();
   let destroyed = false;
   let state: ViewerState | null = null;
+  let mediaPaused = false;
   let gen = 0;
   let activePc: RTCPeerConnection | null = null;
+  let activeChatDc: RTCDataChannel | null = null;
+  let activePlayerDc: RTCDataChannel | null = null;
+  let streamStartedAtMs: number | null = null;
   let mqttClient: mqtt.MqttClient | null = null;
   let activeAnswerTopic: string | null = null;
   let onMqttConnected: (() => void) | null = null;
@@ -177,7 +239,7 @@ export function startViewer(
     c.on("message", async (topic, payload) => {
       if (mqttClient !== c || destroyed) return;
       if (topic === eventsTopic) {
-        if (state === "paused" || !aesKey) return;
+        if (!aesKey) return;
         try {
           const { iv, data } = JSON.parse(payload.toString()) as {
             iv?: string;
@@ -222,6 +284,25 @@ export function startViewer(
   };
 
   const closePc = () => {
+    if (activePlayerDc) {
+      const dc = activePlayerDc;
+      activePlayerDc = null;
+      dc.onopen = null;
+      dc.onclose = null;
+      dc.onmessage = null;
+      dc.close();
+      streamStartedAtMs = null;
+      callbacks?.onStats?.(null);
+    }
+    if (activeChatDc) {
+      const dc = activeChatDc;
+      activeChatDc = null;
+      dc.onopen = null;
+      dc.onclose = null;
+      dc.onmessage = null;
+      dc.close();
+      callbacks?.onOpen?.(false);
+    }
     const stream = videoEl.srcObject as MediaStream | null;
     if (stream) {
       for (const track of stream.getTracks()) {
@@ -239,25 +320,75 @@ export function startViewer(
     pc.close();
   };
 
+  const setMediaPaused = (next: boolean) => {
+    if (mediaPaused === next) return;
+    mediaPaused = next;
+    setPaused(next);
+  };
+
+  const sendMediaPaused = (paused: boolean) => {
+    if (!activePlayerDc || activePlayerDc.readyState !== "open") return;
+    try {
+      activePlayerDc.send(JSON.stringify({ paused }));
+    } catch {}
+  };
+
+  const playVideo = async () => {
+    try {
+      await videoEl.play();
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (err instanceof DOMException && err.name === "NotAllowedError") {
+        if (!videoEl.muted) {
+          videoEl.muted = true;
+          try {
+            await videoEl.play();
+            return;
+          } catch (retryErr: unknown) {
+            if (
+              retryErr instanceof DOMException &&
+              retryErr.name === "AbortError"
+            ) {
+              return;
+            }
+            err = retryErr;
+          }
+        }
+        console.warn("[Video] Autoplay blocked:", err);
+        if (!mediaPaused) pause();
+        return;
+      }
+      console.warn("[Video] Play failed:", err);
+    }
+  };
+
   const pause = () => {
-    if (destroyed || state === "paused") return;
-    gen++;
-    clearTimers();
-    closeMqtt();
+    if (destroyed || state === "invalid" || mediaPaused) return;
+    setMediaPaused(true);
     videoEl.pause();
-    closePc();
-    transition("paused");
+    sendMediaPaused(true);
+    if (state === "buffering") {
+      transition("live", "paused");
+    }
   };
 
   const play = () => {
-    if (destroyed) return;
-    if (state === "paused" || isStandby(state)) {
-      void connect();
-    } else if (videoEl.paused && videoEl.srcObject) {
-      videoEl.play().catch((err: unknown) => {
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        console.warn("[Video] Play failed:", err);
-      });
+    if (destroyed || state === "invalid") return;
+    const wasPaused = mediaPaused;
+    setMediaPaused(false);
+    if (isStandby(state)) {
+      void connect("play");
+      return;
+    }
+    const connected = activePc?.connectionState === "connected";
+    if (wasPaused) {
+      sendMediaPaused(false);
+      if (connected && activePlayerDc?.readyState === "open") {
+        transition("buffering", "resume");
+      }
+    }
+    if ((wasPaused || connected) && videoEl.paused && videoEl.srcObject) {
+      playVideo();
     }
   };
 
@@ -265,7 +396,7 @@ export function startViewer(
     reason: string,
     nextState: StandbyState = "waiting",
   ) => {
-    if (destroyed || state === "paused" || !aesKey) return;
+    if (destroyed || !aesKey) return;
     gen++;
     clearTimers();
     clearSignalingHooks();
@@ -287,7 +418,6 @@ export function startViewer(
     }
     const key = aesKey;
     const myGen = ++gen;
-    const viewerId = crypto.randomUUID();
     clearTimers();
     clearSignalingHooks();
     closePc();
@@ -304,26 +434,9 @@ export function startViewer(
       mediaStream.addTrack(e.track);
       if (videoEl.srcObject !== mediaStream) {
         videoEl.srcObject = mediaStream;
-        videoEl.play().catch((err: unknown) => {
-          if (err instanceof DOMException && err.name === "AbortError") return;
-          if (
-            err instanceof DOMException &&
-            err.name === "NotAllowedError" &&
-            !videoEl.muted
-          ) {
-            videoEl.muted = true;
-            videoEl.play().catch((retryErr: unknown) => {
-              if (
-                retryErr instanceof DOMException &&
-                retryErr.name === "AbortError"
-              )
-                return;
-              console.warn("[Video] Autoplay blocked:", retryErr);
-            });
-            return;
-          }
-          console.warn("[Video] Autoplay blocked:", err);
-        });
+        if (!mediaPaused) {
+          playVideo();
+        }
       }
     };
 
@@ -646,7 +759,12 @@ export function startViewer(
         wasLive = true;
         clearTimeout(phaseTimer);
         phaseTimer = undefined;
-        if (state !== "live") transition("live");
+        if (state !== "live" && state !== "buffering") {
+          transition("live");
+        }
+        if (!mediaPaused && videoEl.paused && videoEl.srcObject) {
+          playVideo();
+        }
         if (!statsTimer) scheduleStats();
       } else if (s === "disconnected") {
         clearTimeout(phaseTimer);
@@ -668,6 +786,116 @@ export function startViewer(
     try {
       pc.addTransceiver("video", { direction: "recvonly" });
       pc.addTransceiver("audio", { direction: "recvonly" });
+      const playerDc = pc.createDataChannel("player");
+      activePlayerDc = playerDc;
+      playerDc.onopen = () => {
+        if (gen !== myGen || activePlayerDc !== playerDc) return;
+        sendMediaPaused(mediaPaused);
+      };
+      playerDc.onclose = () => {
+        if (activePlayerDc === playerDc) {
+          activePlayerDc = null;
+          streamStartedAtMs = null;
+          callbacks?.onStats?.(null);
+        }
+      };
+      playerDc.onmessage = (ev) => {
+        if (gen !== myGen || typeof ev.data !== "string") return;
+        try {
+          const pkt = JSON.parse(ev.data) as {
+            resumed?: boolean;
+            viewers?: number;
+            uptimeMs?: number;
+          };
+          if (pkt.resumed && state === "buffering" && !mediaPaused) {
+            transition("live");
+          }
+          if (typeof pkt.viewers === "number") {
+            if (
+              typeof pkt.uptimeMs === "number" &&
+              Number.isFinite(pkt.uptimeMs)
+            ) {
+              const candidate = Date.now() - Math.max(0, pkt.uptimeMs);
+              if (
+                streamStartedAtMs === null ||
+                Math.abs(candidate - streamStartedAtMs) > 2000
+              ) {
+                streamStartedAtMs = candidate;
+              }
+            } else {
+              streamStartedAtMs = null;
+            }
+            callbacks?.onStats?.({
+              viewers: pkt.viewers,
+              startedAtMs: streamStartedAtMs,
+            });
+          }
+        } catch {}
+      };
+      const dc = pc.createDataChannel("chat");
+      activeChatDc = dc;
+      dc.onopen = () => {
+        if (gen !== myGen || activeChatDc !== dc) return;
+        callbacks?.onOpen?.(true);
+      };
+      dc.onclose = () => {
+        if (activeChatDc === dc) {
+          activeChatDc = null;
+          callbacks?.onOpen?.(false);
+        }
+      };
+      dc.onmessage = (ev) => {
+        if (gen !== myGen || typeof ev.data !== "string") return;
+        try {
+          const pkt = JSON.parse(ev.data) as {
+            type?: string;
+            messages?: ChatMessage[];
+            users?: unknown[];
+            joined?: unknown[];
+            left?: unknown[];
+            id?: number;
+            name?: string;
+            discordId?: string;
+            text?: string;
+            ts?: number;
+            code?: ChatErrorCode;
+            retryAfterMs?: number;
+          };
+          if (pkt.type === "history" && Array.isArray(pkt.messages)) {
+            callbacks?.onHistory?.(pkt.messages);
+          } else if (
+            pkt.type === "msg" &&
+            typeof pkt.id === "number" &&
+            typeof pkt.name === "string" &&
+            typeof pkt.text === "string" &&
+            typeof pkt.ts === "number"
+          ) {
+            callbacks?.onMessage?.({
+              id: pkt.id,
+              name: pkt.name,
+              discordId: pkt.discordId,
+              text: pkt.text,
+              ts: pkt.ts,
+            });
+          } else if (pkt.type === "users" && Array.isArray(pkt.users)) {
+            callbacks?.onUsers?.(
+              pkt.users.filter((u): u is string => typeof u === "string"),
+            );
+          } else if (pkt.type === "users_delta") {
+            const joined = Array.isArray(pkt.joined)
+              ? pkt.joined.filter((u): u is string => typeof u === "string")
+              : [];
+            const left = Array.isArray(pkt.left)
+              ? pkt.left.filter((u): u is string => typeof u === "string")
+              : [];
+            if (joined.length > 0 || left.length > 0) {
+              callbacks?.onUsersDelta?.(joined, left);
+            }
+          } else if (pkt.type === "error" && pkt.code) {
+            callbacks?.onError?.(pkt.code, pkt.retryAfterMs);
+          }
+        } catch {}
+      };
       const gatherStartMs = performance.now();
       await pc.setLocalDescription(await pc.createOffer());
       if (gen !== myGen) return;
@@ -790,6 +1018,7 @@ export function startViewer(
               JSON.stringify({
                 ts: Date.now(),
                 sdp: pc.localDescription!.sdp,
+                paused: mediaPaused,
               }),
             ),
           );
@@ -822,14 +1051,20 @@ export function startViewer(
   };
 
   const onPause = () => {
-    if (!videoEl.paused || state !== "live") return;
+    if (
+      !videoEl.paused ||
+      mediaPaused ||
+      (state !== "live" && state !== "buffering")
+    ) {
+      return;
+    }
     const stream = videoEl.srcObject as MediaStream | null;
     if (!stream?.getTracks().some((t) => t.readyState === "live")) return;
     pause();
   };
 
   const onPlay = () => {
-    if (state === "paused") {
+    if (mediaPaused) {
       play();
     }
   };
@@ -859,7 +1094,7 @@ export function startViewer(
   };
 
   const onPageShow = (e: PageTransitionEvent) => {
-    if (e.persisted && state !== "paused") {
+    if (e.persisted) {
       void connect("bfcache");
     }
   };
@@ -902,9 +1137,40 @@ export function startViewer(
     void connect();
   })();
 
+  const sendChatPacket = (
+    packet: Record<string, unknown>,
+    identity?: { guest?: string; discordToken?: string },
+  ): boolean => {
+    if (!activeChatDc || activeChatDc.readyState !== "open") return false;
+    try {
+      activeChatDc.send(
+        JSON.stringify({
+          ...packet,
+          ...(identity?.guest ? { guest: identity.guest } : {}),
+          ...(identity?.discordToken
+            ? { discordToken: identity.discordToken }
+            : {}),
+        }),
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const sendChat: ViewerController["sendChat"] = (payload) =>
+    sendChatPacket({ type: "msg", text: payload.text }, payload);
+
+  const identifyChat: ViewerController["identifyChat"] = (payload) =>
+    payload
+      ? sendChatPacket({ type: "identify" }, payload)
+      : sendChatPacket({ type: "unidentify" });
+
   return {
     play,
     pause,
+    sendChat,
+    identifyChat,
     destroy: () => {
       destroyed = true;
       gen++;

@@ -18,6 +18,7 @@ const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 pub struct ViewerOffer {
     pub viewer_id: String,
     pub sdp: String,
+    pub paused: bool,
     pub reply: oneshot::Sender<Result<String, String>>,
 }
 
@@ -39,6 +40,8 @@ struct EncryptedOfferEnvelope {
 struct OfferPayload {
     ts: i64,
     sdp: String,
+    #[serde(default)]
+    paused: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -298,6 +301,7 @@ fn handle_incoming_offer(
         .try_send(ViewerOffer {
             viewer_id: env.viewer_id.clone(),
             sdp: payload.sdp,
+            paused: payload.paused,
             reply: reply_tx,
         })
         .is_err()

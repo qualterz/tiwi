@@ -86,3 +86,48 @@ video::-webkit-media-controls {
 .control-kbd:has(svg) {
   padding: 0;
 }
+
+dialog.chat-auth-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.chat-auth-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.7);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.chat-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--control-muted) transparent;
+}
+
+.ambient-glow {
+  filter: blur(90px) saturate(1.4);
+  transform: scale(1.06) translateZ(0);
+  will-change: opacity;
+}
+
+:root {
+  --chat-width: 21rem;
+}
+
+.player-stage {
+  aspect-ratio: var(--video-ar, 1.777778);
+}
+
+@media (min-width: 1024px) {
+  .player-stage {
+    width: min(
+      calc(100vw - var(--chat-width) - 2rem - 2px),
+      calc((100dvh - 2rem - 2px) * var(--video-ar, 1.777778))
+    );
+  }
+}
+
+.player-stage:fullscreen {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  aspect-ratio: auto;
+}

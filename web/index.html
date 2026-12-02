@@ -7,9 +7,36 @@
     <link rel="icon" type="image/svg+xml" href="./logo.svg" />
     <title>Tiwi Stream</title>
     <script>
-      if (location.hash.length <= 1) {
-        location.replace(new URL("home/", location.href).href);
-      }
+      (function () {
+        var hashParams = new URLSearchParams(location.hash.slice(1));
+        var queryParams = new URLSearchParams(location.search);
+        var accessToken = hashParams.get("access_token");
+        var error =
+          hashParams.get("error_description") ||
+          hashParams.get("error") ||
+          queryParams.get("error_description") ||
+          queryParams.get("error");
+
+        if (window.opener && (accessToken || error)) {
+          window.__TIWI_AUTH_POPUP__ = true;
+          var expiresIn = Number(hashParams.get("expires_in") || "0");
+          window.opener.postMessage(
+            {
+              type: "tiwi:discord-auth",
+              accessToken: accessToken || null,
+              expiresIn: Number.isFinite(expiresIn) ? expiresIn : 0,
+              error: error || null,
+            },
+            location.origin,
+          );
+          window.close();
+          return;
+        }
+
+        if (location.hash.length <= 1) {
+          location.replace(new URL("home/", location.href).href);
+        }
+      })();
     </script>
   </head>
   <body class="bg-zinc-950 text-zinc-100 antialiased">

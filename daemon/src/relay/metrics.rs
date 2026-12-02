@@ -425,6 +425,7 @@ pub struct RelayMetrics {
     congested_streak: u8,
     clean_since: Option<Instant>,
     pub last_tick: Instant,
+    pub last_broadcast_viewers: Option<usize>,
 
     // Per-interval delta counters (reset on each snapshot)
     pli_sent: u64,
@@ -442,6 +443,7 @@ impl RelayMetrics {
             congested_streak: 0,
             clean_since: None,
             last_tick: now,
+            last_broadcast_viewers: None,
             pli_sent: 0,
             udp_drops: 0,
             offers_rejected: 0,
@@ -585,6 +587,7 @@ impl RelayMetrics {
         self.pli_sent = 0;
         self.udp_drops = 0;
         self.offers_rejected = 0;
+        self.last_broadcast_viewers = None;
     }
 }
 

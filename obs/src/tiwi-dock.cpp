@@ -13,6 +13,7 @@
 #include <QMetaObject>
 #include <QPainter>
 #include <QPointer>
+#include <QSignalBlocker>
 #include <QStyle>
 #include <QVBoxLayout>
 
@@ -313,14 +314,20 @@ TiwiDock::TiwiDock(QWidget *parent) : QWidget(parent) {
     linkRow->addWidget(regenBtn_);
     controls->addLayout(linkRow);
 
-    errorLabel_ = new QLabel(this);
-    errorLabel_->setWordWrap(true);
-    errorLabel_->setStyleSheet("color: #f87171;");
-    errorLabel_->hide();
-    controls->addWidget(errorLabel_);
+    discordCheck_ = new QCheckBox("Discord Activity", this);
+    discordCheck_->setToolTip("Show a Watch button on your Discord activity while streaming");
+    discordCheck_->setChecked(discordActivity_);
+    controls->addWidget(discordCheck_);
 
     root->addLayout(controls);
     root->addStretch();
+
+    errorLabel_ = new QLabel(this);
+    errorLabel_->setWordWrap(true);
+    errorLabel_->setContentsMargins(6, 4, 6, 4);
+    errorLabel_->setStyleSheet("color: #f87171;");
+    errorLabel_->hide();
+    root->addWidget(errorLabel_);
 
     // Match OBSBasicStatusBar / StatusBarWidget styling from OBS's Yami theme.
     auto *statusBar = new QFrame(this);
@@ -404,6 +411,7 @@ TiwiDock::TiwiDock(QWidget *parent) : QWidget(parent) {
     connect(toggleBtn_, &QPushButton::clicked, this, &TiwiDock::onToggleStream);
     connect(copyLinkBtn_, &QPushButton::clicked, this, &TiwiDock::onCopyLink);
     connect(regenBtn_, &QPushButton::clicked, this, &TiwiDock::onRegenerateToken);
+    connect(discordCheck_, &QCheckBox::toggled, this, &TiwiDock::onToggleDiscordActivity);
 
     restartEngine();
     streaming_ = false;
@@ -594,7 +602,11 @@ void TiwiDock::loadConfig() {
             mqttUrl_ = m;
         if (const char *s = obs_data_get_string(data, "stun_server"); s && *s)
             stunServer_ = s;
+        if (const char *d = obs_data_get_string(data, "discord_app_id"); d && *d)
+            discordAppId_ = d;
         setupCompleted_ = obs_data_get_bool(data, "setup_completed");
+        discordActivity_ = obs_data_get_bool(data, "discord_activity");
+        discordActivityWarned_ = obs_data_get_bool(data, "discord_activity_warned");
         obs_data_release(data);
     }
 
@@ -626,7 +638,11 @@ void TiwiDock::saveConfig() const {
         obs_data_set_string(data, "mqtt_url", mqttUrl_.c_str());
     if (!stunServer_.empty())
         obs_data_set_string(data, "stun_server", stunServer_.c_str());
+    if (!discordAppId_.empty())
+        obs_data_set_string(data, "discord_app_id", discordAppId_.c_str());
     obs_data_set_bool(data, "setup_completed", setupCompleted_);
+    obs_data_set_bool(data, "discord_activity", discordActivity_);
+    obs_data_set_bool(data, "discord_activity_warned", discordActivityWarned_);
     obs_data_save_json_safe(data, path, "tmp", "bak");
     obs_data_release(data);
     bfree(path);
@@ -644,6 +660,8 @@ void TiwiDock::restartEngine() {
     cfg.viewer_url = viewerUrl_.c_str();
     cfg.mqtt_url = mqttUrl_.c_str();
     cfg.stun_server = stunServer_.c_str();
+    cfg.discord_activity = discordActivity_;
+    cfg.discord_app_id = discordAppId_.c_str();
 
     engine_ = tiwi_engine_create(&cfg);
     tiwi_output_set_engine(engine_);
@@ -774,7 +792,7 @@ void TiwiDock::startStandaloneStream() {
         releaseOutput();
         streaming_ = false;
         updateUiState();
-        showError("Failed to start stream. Check OBS log for details.");
+        showError("Couldn't start stream. Check the OBS log for details.");
         return;
     }
 
@@ -787,7 +805,7 @@ void TiwiDock::startStandaloneStream() {
         releaseOutput();
         streaming_ = false;
         updateUiState();
-        showError("Failed to start stream. Check OBS log for details.");
+        showError("Couldn't start stream. Check the OBS log for details.");
         return;
     }
 
@@ -804,7 +822,7 @@ void TiwiDock::startStandaloneStream() {
         const char *lastErr = obs_output_get_last_error(output_);
         const QString errMsg = (lastErr && *lastErr)
             ? QString::fromUtf8(lastErr)
-            : QStringLiteral("Failed to start stream. Check OBS log for details.");
+            : QStringLiteral("Couldn't start stream. Check the OBS log for details.");
         blog(LOG_ERROR, "[tiwi] Failed to start standalone Tiwi output with '%s'", venc_id.c_str());
         releaseOutput();
         streaming_ = false;
@@ -894,6 +912,39 @@ void TiwiDock::onRegenerateToken() {
     }
 }
 
+void TiwiDock::onToggleDiscordActivity(bool checked) {
+    if (checked && !discordActivityWarned_) {
+        QWidget *parent = static_cast<QWidget *>(obs_frontend_get_main_window());
+        QMessageBox box(parent ? parent : this);
+        box.setIcon(QMessageBox::Question);
+        box.setWindowTitle("Discord Activity");
+        box.setText("Enable Discord Activity?");
+        box.setInformativeText(
+            "It adds a Watch link to your Discord status.\n\n"
+            "Anyone who can see your Discord activity can open your stream, including members of servers where Activity Status is on.\n\n"
+            "To limit visibility to friends, turn off Activity Status in each server's Privacy Settings.\n\n"
+            "You can regenerate your link at any time to revoke access."
+        );
+        QPushButton *enableBtn = box.addButton("Enable", QMessageBox::AcceptRole);
+        QPushButton *cancelBtn = box.addButton("Cancel", QMessageBox::RejectRole);
+        box.setDefaultButton(cancelBtn);
+        box.setEscapeButton(cancelBtn);
+        box.exec();
+        if (box.clickedButton() != enableBtn) {
+            QSignalBlocker blocker(discordCheck_);
+            discordCheck_->setChecked(false);
+            return;
+        }
+        discordActivityWarned_ = true;
+    }
+
+    discordActivity_ = checked;
+    saveConfig();
+    if (engine_) {
+        tiwi_engine_set_discord_activity(engine_, discordActivity_);
+    }
+}
+
 void TiwiDock::showFirstRunDialog() {
     if (setupCompleted_) {
         return;
@@ -902,12 +953,12 @@ void TiwiDock::showFirstRunDialog() {
     QWidget *parent = static_cast<QWidget *>(obs_frontend_get_main_window());
     QMessageBox box(parent ? parent : this);
     box.setIcon(QMessageBox::Question);
-    box.setWindowTitle("Tiwi setup");
+    box.setWindowTitle("Tiwi Setup");
     box.setText("Update OBS streaming settings for Tiwi?");
     box.setInformativeText(
         QString(
-            "Tiwi uses your OBS streaming settings (Settings > Output > Streaming).\n\n"
-            "If you apply the defaults, Tiwi will set your current OBS profile to %1, 4000 kbps CBR, and low latency. "
+            "It uses your OBS streaming settings (Settings > Output > Streaming).\n\n"
+            "If you apply the defaults, it will set your current OBS profile to %1, 4000 kbps CBR, and low latency.\n\n"
             "You can change these settings at any time in Settings > Output."
         )
             .arg(rec.displayName)
@@ -1001,7 +1052,7 @@ void TiwiDock::onPollMetrics() {
 
     if (!m.signaling_connected) {
         outIconLabel_->setPixmap(loadStatusIcon("network-disconnected.svg", 14));
-        showWarning("Signaling disconnected — reconnecting...");
+        showWarning("Connection lost. Reconnecting...");
     } else {
         clearWarning();
     }
@@ -1015,7 +1066,7 @@ void TiwiDock::onPollMetrics() {
         }
         const QString idleTip = m.signaling_connected
             ? QString("Waiting for viewers | %1").arg(droppedStr)
-            : QString("Signaling disconnected | %1").arg(droppedStr);
+            : QString("Connection lost | %1").arg(droppedStr);
         outIconLabel_->setToolTip(idleTip);
         outLabel_->setToolTip(idleTip);
         rttLabel_->setToolTip(idleTip);
@@ -1044,8 +1095,8 @@ void TiwiDock::onPollMetrics() {
     const QString statsTip = QString("Loss: %1% | %2%3%4")
         .arg(m.loss_pct, 0, 'f', 1)
         .arg(droppedStr)
-        .arg(m.congested ? " | Congested" : "")
-        .arg(!m.signaling_connected ? " | Signaling disconnected" : "");
+        .arg(m.congested ? " | Slow upload" : "")
+        .arg(!m.signaling_connected ? " | Connection lost" : "");
     outIconLabel_->setToolTip(statsTip);
     outLabel_->setToolTip(statsTip);
     rttLabel_->setToolTip(statsTip);

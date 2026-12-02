@@ -1,3 +1,5 @@
+pub(crate) mod chat;
+pub mod discord;
 pub mod relay;
 pub mod signal;
 #[cfg(feature = "sim")]
@@ -16,6 +18,7 @@ use rand::RngCore;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::info;
 
+pub use discord::{DEFAULT_DISCORD_APP_ID, DiscordPresence};
 pub use relay::DirectCommand;
 pub use relay::metrics::{MetricsSnapshot, MetricsWriter, format_utc_filename_ts, prune_old_files};
 pub use relay::packetize::{DirectVideoConfig, EncodedFrame, VideoCodec};
@@ -36,6 +39,8 @@ pub struct RelayConfig {
     pub max_peers: usize,
     pub max_uplink_mbps: f64,
     pub logs_dir: Option<PathBuf>,
+    pub discord_activity: bool,
+    pub discord_app_id: String,
 }
 
 impl Default for RelayConfig {
@@ -50,6 +55,8 @@ impl Default for RelayConfig {
             max_peers: 0,
             max_uplink_mbps: 0.0,
             logs_dir: None,
+            discord_activity: false,
+            discord_app_id: DEFAULT_DISCORD_APP_ID.to_string(),
         }
     }
 }
@@ -79,6 +86,7 @@ pub struct DirectEngine {
     status_rx: watch::Receiver<Option<MetricsSnapshot>>,
     signaling_connected: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
+    discord: DiscordPresence,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -88,6 +96,7 @@ impl DirectEngine {
             config.token = generate_token();
         }
         let watch_url = config.watch_url();
+        let discord = DiscordPresence::new(config.discord_app_id.clone(), config.discord_activity);
 
         let (direct_tx, direct_rx) = mpsc::channel(512);
         let (offer_tx, offer_rx) = mpsc::channel(64);
@@ -142,6 +151,7 @@ impl DirectEngine {
             status_rx,
             signaling_connected,
             shutdown_tx,
+            discord,
             worker: Some(worker),
         })
     }
@@ -150,11 +160,21 @@ impl DirectEngine {
         &self.watch_url
     }
 
+    /// Enables or disables Discord Activity live.
+    pub fn set_discord_activity(&self, enabled: bool) {
+        self.discord.set_enabled(enabled);
+    }
+
     /// Announces stream start and initializes the RTP packetizer for the given video codec.
     pub fn start_stream(&self, video: DirectVideoConfig, run_ts: String) -> bool {
-        self.direct_tx
+        let ok = self
+            .direct_tx
             .blocking_send(DirectCommand::Start { video, run_ts })
-            .is_ok()
+            .is_ok();
+        if ok {
+            self.discord.set_streaming(self.watch_url.clone());
+        }
+        ok
     }
 
     /// Pushes an encoded video or audio frame without blocking the caller thread.
@@ -164,6 +184,7 @@ impl DirectEngine {
 
     /// Tears down all viewer sessions and announces stream stop over signaling.
     pub fn stop_stream(&self) -> bool {
+        self.discord.stop_streaming();
         let (tx, rx) = oneshot::channel();
         if self
             .direct_tx

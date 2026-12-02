@@ -34,6 +34,8 @@ typedef struct TiwiConfig {
     uint16_t media_port;
     uint32_t max_peers;
     double max_uplink_mbps;
+    bool discord_activity;
+    const char *discord_app_id;
 } TiwiConfig;
 
 typedef struct TiwiMetrics {
@@ -60,6 +62,9 @@ void tiwi_engine_destroy(TiwiEngine *engine);
 
 /* Copies the full "<viewer_url>#<token>" watch URL into out_buf (null-terminated). */
 bool tiwi_engine_watch_url(const TiwiEngine *engine, char *out_buf, size_t out_len);
+
+/* Enables or disables Discord Activity live. */
+void tiwi_engine_set_discord_activity(TiwiEngine *engine, bool enabled);
 
 /* Announces stream start and initializes the RTP packetizer for the active video codec. */
 bool tiwi_engine_start_stream(

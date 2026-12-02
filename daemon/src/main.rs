@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use clap::Parser;
-use tiwi_daemon::{RelayConfig, relay, signal, whip};
+use tiwi_daemon::{DiscordPresence, RelayConfig, relay, signal, whip};
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -50,8 +50,8 @@ async fn main() {
 
     let use_tui = std::io::stdout().is_terminal() && !verbose;
 
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("tiwi=info"));
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("tiwi=info,tiwi_daemon=info"));
 
     let run_ts = relay::metrics::format_utc_filename_ts(SystemTime::now());
     let logs_dir = cfg.resolved_logs_dir();
@@ -164,7 +164,12 @@ async fn main() {
             max_peers: cfg.max_peers,
             max_uplink_mbps: cfg.max_uplink_mbps,
         };
-        tokio::spawn(tui::run(header, limits, status_rx, shutdown_rx.clone()))
+        tokio::spawn(tui::run(
+            header,
+            limits,
+            status_rx.clone(),
+            shutdown_rx.clone(),
+        ))
     });
 
     // Dedicated OS thread running a single-threaded tokio reactor for str0m media I/O.
@@ -178,6 +183,9 @@ async fn main() {
         max_peers: cfg.max_peers,
         max_uplink_mbps: cfg.max_uplink_mbps,
         logs_dir: cfg.resolved_logs_dir(),
+        // Discord Activity is driven by `discord_task` below in the standalone CLI.
+        discord_activity: false,
+        discord_app_id: String::new(),
     };
     let media_shutdown = shutdown_rx.clone();
     let media_handle = std::thread::Builder::new()
@@ -198,6 +206,41 @@ async fn main() {
             ));
         })
         .expect("failed to spawn media thread");
+
+    // Optional Discord Activity watcher driven by relay live state.
+    let discord_task = cfg.discord_activity.then(|| {
+        let mut status_rx = status_rx.clone();
+        let mut shutdown_rx = shutdown_rx.clone();
+        let watch_url = cfg.watch_url();
+        let app_id = cfg.discord_app_id.clone();
+        tokio::spawn(async move {
+            let presence = DiscordPresence::new(app_id, true);
+            let mut live = false;
+            loop {
+                tokio::select! {
+                    res = status_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let now_live = status_rx.borrow().is_some();
+                        if now_live != live {
+                            live = now_live;
+                            if live {
+                                presence.set_streaming(watch_url.clone());
+                            } else {
+                                presence.stop_streaming();
+                            }
+                        }
+                    }
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    });
 
     // Control-plane MQTT signaling task (exits cleanly once relay closes signal_tx).
     let signal_task = tokio::spawn(signal::run(
@@ -232,6 +275,9 @@ async fn main() {
     let _ = media_handle.join();
     let _ = signal_task.await;
     if let Some(task) = tui_task {
+        let _ = task.await;
+    }
+    if let Some(task) = discord_task {
         let _ = task.await;
     }
     info!("Stopped cleanly");

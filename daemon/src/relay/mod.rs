@@ -11,6 +11,7 @@ use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError, TryRecvError, TrySendE
 use std::time::{Duration, Instant};
 
 use str0m::change::SdpOffer;
+use str0m::channel::ChannelId;
 use str0m::config::DtlsCert;
 use str0m::crypto as str0m_crypto;
 use str0m::format::{Codec, CodecConfig, FormatParams, PayloadParams};
@@ -38,6 +39,7 @@ use self::net::{
 };
 use self::packetize::{DirectVideoConfig, EncodedFrame, FramePacketizer};
 use crate::RelayConfig;
+use crate::chat::{CHAT_CHANNEL_LABEL, ChatEvent, ChatOut, run_chat_hub};
 use crate::signal::{SignalEvent, ViewerOffer};
 #[cfg(feature = "whip")]
 use crate::whip::{WhipAccepted, WhipCommand, WhipError};
@@ -55,6 +57,7 @@ pub enum DirectCommand {
     },
 }
 
+const PLAYER_CHANNEL_LABEL: &str = "player";
 const VIEWER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(feature = "whip")]
 const INGEST_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -137,6 +140,12 @@ pub(crate) struct ViewerSession {
     pub(crate) rtx_enabled: bool,
     /// Symmetric NAT rebind latch: `(original_str0m_dest, current_nat_source)` once connected.
     latched_addr: Option<(SocketAddr, SocketAddr)>,
+    pub(crate) media_paused: bool,
+    pub(crate) awaiting_keyframe: bool,
+    pub(crate) chat_channel: Option<ChannelId>,
+    pub(crate) player_channel: Option<ChannelId>,
+    pub(crate) player_stats_sent: bool,
+    pub(crate) chat_tx: Option<mpsc::Sender<ChatEvent>>,
 }
 
 /// RFC 7983 / RFC 5761 packet classification: STUN (0..=3), ZRTP (16..=19), DTLS (20..=63),
@@ -367,6 +376,7 @@ impl ShardPacer {
 
 pub(crate) struct SharedRtp {
     pub(crate) is_video: bool,
+    pub(crate) is_keyframe_start: bool,
     pub(crate) timestamp: u32,
     pub(crate) wall_time: Instant,
     pub(crate) marker: bool,
@@ -378,10 +388,18 @@ enum ShardMsg {
     AddViewer {
         viewer_id: String,
         sdp: String,
+        paused: bool,
         video_spec: Option<(Codec, FormatParams)>,
         reply: oneshot::Sender<Result<String, String>>,
     },
     SetCongested(bool),
+    StreamStarted(Option<Instant>),
+    ViewerCount(usize),
+    ChatBroadcast(Arc<str>),
+    ChatSend {
+        viewer_id: String,
+        payload: Arc<str>,
+    },
     ClearViewers,
     Shutdown,
 }
@@ -407,6 +425,7 @@ fn spawn_egress_shards(
     shard_count: usize,
     pli_tx: &mpsc::Sender<()>,
     dtls_cert: &Option<DtlsCert>,
+    chat_tx: &mpsc::Sender<ChatEvent>,
 ) -> Option<Vec<ShardHandle>> {
     let mut shards: Vec<ShardHandle> = Vec::with_capacity(shard_count);
     for (shard_id, (shard_tokio_sock, shard_bound)) in gathered.enumerate() {
@@ -422,19 +441,26 @@ fn spawn_egress_shards(
         let shard_counters = Arc::clone(&counters);
         let shard_pli_tx = pli_tx.clone();
         let shard_cert = dtls_cert.clone();
+        let shard_chat_tx = chat_tx.clone();
+        let shard = EgressShard {
+            shard_id,
+            socket: shard_socket,
+            bound: shard_bound,
+            counters: shard_counters,
+            pli_tx: shard_pli_tx,
+            dtls_cert: shard_cert,
+            chat_tx: shard_chat_tx,
+            viewers: BTreeMap::new(),
+            addr_to_viewer: HashMap::new(),
+            pacer: ShardPacer::new(Instant::now()),
+            udp_buf: vec![0u8; 2048],
+            congested: false,
+            stream_started_at: None,
+            total_viewers: 0,
+        };
         let handle = std::thread::Builder::new()
             .name(format!("tiwi-egress-{shard_id}"))
-            .spawn(move || {
-                run_egress_shard(
-                    shard_id,
-                    rx,
-                    shard_socket,
-                    shard_bound,
-                    shard_counters,
-                    shard_pli_tx,
-                    shard_cert,
-                );
-            })
+            .spawn(move || shard.run(rx))
             .expect("failed to spawn egress shard thread");
         shards.push(ShardHandle {
             tx,
@@ -443,6 +469,29 @@ fn spawn_egress_shards(
         });
     }
     Some(shards)
+}
+
+fn spawn_chat_hub(
+    chat_rx: mpsc::Receiver<ChatEvent>,
+    shards: &[ShardHandle],
+) -> tokio::task::JoinHandle<()> {
+    let shard_txs: Vec<std_mpsc::SyncSender<ShardMsg>> =
+        shards.iter().map(|s| s.tx.clone()).collect();
+    tokio::spawn(run_chat_hub(chat_rx, move |out| match out {
+        ChatOut::Broadcast(payload) => {
+            for tx in &shard_txs {
+                let _ = tx.try_send(ShardMsg::ChatBroadcast(Arc::clone(&payload)));
+            }
+        }
+        ChatOut::Send { viewer_id, payload } => {
+            for tx in &shard_txs {
+                let _ = tx.try_send(ShardMsg::ChatSend {
+                    viewer_id: viewer_id.clone(),
+                    payload: Arc::clone(&payload),
+                });
+            }
+        }
+    }))
 }
 
 fn shutdown_shards(shards: &mut [ShardHandle], metrics_writer: &mut Option<MetricsWriter>) {
@@ -509,6 +558,13 @@ fn tick_metrics_interval(
         warn!(congested, "Uplink congestion state changed");
         for shard in shards {
             let _ = shard.tx.try_send(ShardMsg::SetCongested(congested));
+        }
+    }
+
+    if metrics.last_broadcast_viewers != Some(total_connected) {
+        metrics.last_broadcast_viewers = Some(total_connected);
+        for shard in shards {
+            let _ = shard.tx.try_send(ShardMsg::ViewerCount(total_connected));
         }
     }
 
@@ -607,11 +663,17 @@ pub async fn run_direct(
         .generate_certificate();
 
     let (pli_tx, mut pli_rx) = mpsc::channel::<()>(64);
-    let Some(mut shards) =
-        spawn_egress_shards(gathered.into_iter(), shard_count, &pli_tx, &dtls_cert)
-    else {
+    let (chat_tx, chat_rx) = mpsc::channel::<ChatEvent>(256);
+    let Some(mut shards) = spawn_egress_shards(
+        gathered.into_iter(),
+        shard_count,
+        &pli_tx,
+        &dtls_cert,
+        &chat_tx,
+    ) else {
         return;
     };
+    let _chat_task = spawn_chat_hub(chat_rx, &shards);
 
     info!(shards = shard_count, "Direct media relay ready");
 
@@ -640,6 +702,7 @@ pub async fn run_direct(
                             let _ = shard.tx.send(ShardMsg::ClearViewers);
                         }
                         metrics.reset_ingest();
+                        let _ = chat_tx.try_send(ChatEvent::Reset);
                         let _ = signal_tx.try_send(SignalEvent::StreamStop);
                     }
                     shutdown_shards(&mut shards, &mut metrics_writer);
@@ -655,6 +718,7 @@ pub async fn run_direct(
                                 let _ = shard.tx.send(ShardMsg::ClearViewers);
                             }
                             metrics.reset_ingest();
+                            let _ = chat_tx.try_send(ChatEvent::Reset);
                         }
                         if let Some(writer) = metrics_writer.take() {
                             writer.finish();
@@ -671,9 +735,13 @@ pub async fn run_direct(
                         let p = FramePacketizer::new(&video);
                         let (codec, _) = p.video_spec();
                         info!(codec = %codec, "Direct stream started");
+                        let started_at = Instant::now();
                         packetizer = Some(p);
-                        metrics.last_tick = Instant::now();
+                        metrics.last_tick = started_at;
                         metrics_rollup = MetricsRollup::new(STDOUT_ROLLUP_TICKS);
+                        for shard in &shards {
+                            let _ = shard.tx.send(ShardMsg::StreamStarted(Some(started_at)));
+                        }
                         let _ = signal_tx.try_send(SignalEvent::StreamStart);
                     }
                     DirectCommand::Frame(frame) => {
@@ -691,8 +759,10 @@ pub async fn run_direct(
                             info!("Direct stream stopped");
                             for shard in &shards {
                                 let _ = shard.tx.send(ShardMsg::ClearViewers);
+                                let _ = shard.tx.send(ShardMsg::StreamStarted(None));
                             }
                             metrics.reset_ingest();
+                            let _ = chat_tx.try_send(ChatEvent::Reset);
                             let _ = signal_tx.try_send(SignalEvent::StreamStop);
                         }
                         if let Some(writer) = metrics_writer.take() {
@@ -807,41 +877,13 @@ pub async fn run(
         .generate_certificate();
 
     let (pli_tx, mut pli_rx) = mpsc::channel::<()>(64);
-    let mut shards: Vec<ShardHandle> = Vec::with_capacity(shard_count);
-
-    for (shard_id, (shard_tokio_sock, shard_bound)) in gathered.enumerate() {
-        let shard_socket = match shard_tokio_sock.into_std() {
-            Ok(s) => s,
-            Err(e) => {
-                error!(shard = shard_id, err = %e, "Failed to convert shard UDP socket");
-                return;
-            }
-        };
-        let (tx, rx) = std_mpsc::sync_channel::<ShardMsg>(SHARD_CHANNEL_CAP);
-        let counters = Arc::new(ShardCounters::new());
-        let shard_counters = Arc::clone(&counters);
-        let shard_pli_tx = pli_tx.clone();
-        let shard_cert = dtls_cert.clone();
-        let handle = std::thread::Builder::new()
-            .name(format!("tiwi-egress-{shard_id}"))
-            .spawn(move || {
-                run_egress_shard(
-                    shard_id,
-                    rx,
-                    shard_socket,
-                    shard_bound,
-                    shard_counters,
-                    shard_pli_tx,
-                    shard_cert,
-                );
-            })
-            .expect("failed to spawn egress shard thread");
-        shards.push(ShardHandle {
-            tx,
-            counters,
-            handle: Some(handle),
-        });
-    }
+    let (chat_tx, chat_rx) = mpsc::channel::<ChatEvent>(256);
+    let Some(mut shards) =
+        spawn_egress_shards(gathered, shard_count, &pli_tx, &dtls_cert, &chat_tx)
+    else {
+        return;
+    };
+    let _chat_task = spawn_chat_hub(chat_rx, &shards);
 
     info!(
         media_port = ingest_bound.local_port,
@@ -876,6 +918,7 @@ pub async fn run(
                             &socket,
                             ingest_bound.is_dual_stack,
                             &mut metrics,
+                            &chat_tx,
                             &signal_tx,
                         );
                     }
@@ -975,6 +1018,7 @@ pub async fn run(
                             &shards,
                             &mut metrics,
                             &socket,
+                            &chat_tx,
                             &signal_tx,
                         );
                         let _ = reply.send(res);
@@ -989,6 +1033,7 @@ pub async fn run(
                                 &socket,
                                 ingest_bound.is_dual_stack,
                                 &mut metrics,
+                                &chat_tx,
                                 &signal_tx,
                             );
                         }
@@ -1018,6 +1063,7 @@ pub async fn run(
                 &socket,
                 ingest_bound.is_dual_stack,
                 &mut metrics,
+                &chat_tx,
                 &signal_tx,
             );
         }
@@ -1061,6 +1107,7 @@ pub async fn run(
                     &socket,
                     ingest_bound.is_dual_stack,
                     &mut metrics,
+                    &chat_tx,
                     &signal_tx,
                 );
             }
@@ -1111,6 +1158,13 @@ pub async fn run(
                     warn!(congested, "Uplink congestion state changed");
                     for shard in &shards {
                         let _ = shard.tx.try_send(ShardMsg::SetCongested(congested));
+                    }
+                }
+
+                if metrics.last_broadcast_viewers != Some(total_connected) {
+                    metrics.last_broadcast_viewers = Some(total_connected);
+                    for shard in &shards {
+                        let _ = shard.tx.try_send(ShardMsg::ViewerCount(total_connected));
                     }
                 }
 
@@ -1227,6 +1281,7 @@ fn handle_whip_offer(
     shards: &[ShardHandle],
     metrics: &mut RelayMetrics,
     socket: &UdpSocket,
+    chat_tx: &mpsc::Sender<ChatEvent>,
     signal_tx: &mpsc::Sender<SignalEvent>,
 ) -> Result<WhipAccepted, WhipError> {
     let offer = SdpOffer::from_sdp_string(&sdp)
@@ -1262,6 +1317,7 @@ fn handle_whip_offer(
             socket,
             bound.is_dual_stack,
             metrics,
+            chat_tx,
             signal_tx,
         );
     }
@@ -1374,6 +1430,7 @@ fn dispatch_viewer_offer_for(
     let msg = ShardMsg::AddViewer {
         viewer_id: offer.viewer_id,
         sdp: offer.sdp,
+        paused: offer.paused,
         video_spec,
         reply: offer.reply,
     };
@@ -1418,6 +1475,10 @@ fn drain_ingest(
             Ok(Output::Event(ev)) => match ev {
                 Event::Connected => {
                     ing.connected = true;
+                    let started_at = Instant::now();
+                    for shard in shards {
+                        let _ = shard.tx.send(ShardMsg::StreamStarted(Some(started_at)));
+                    }
                     info!(session = %ing.id, "WHIP ingest connected");
                     let _ = signal_tx.try_send(SignalEvent::StreamStart);
                 }
@@ -1508,8 +1569,14 @@ fn drain_ingest(
                             continue;
                         }
                         let pkt_arc = shared.get_or_insert_with(|| {
+                            let is_keyframe_start = is_video
+                                && is_rtp_keyframe_start(
+                                    ing.video_spec.map(|(c, _)| c),
+                                    &pkt.payload,
+                                );
                             Arc::new(SharedRtp {
                                 is_video,
+                                is_keyframe_start,
                                 timestamp: pkt.header.timestamp,
                                 wall_time: pkt.timestamp,
                                 marker: pkt.header.marker,
@@ -1581,6 +1648,7 @@ fn teardown_ingest(
     socket: &UdpSocket,
     is_dual_stack: bool,
     metrics: &mut RelayMetrics,
+    chat_tx: &mpsc::Sender<ChatEvent>,
     signal_tx: &mpsc::Sender<SignalEvent>,
 ) {
     let mut was_connected = false;
@@ -1600,8 +1668,10 @@ fn teardown_ingest(
     }
     for shard in shards {
         let _ = shard.tx.send(ShardMsg::ClearViewers);
+        let _ = shard.tx.send(ShardMsg::StreamStarted(None));
     }
     metrics.reset_ingest();
+    let _ = chat_tx.try_send(ChatEvent::Reset);
     // Only announce a stop for streams that were actually announced as started.
     if was_connected {
         let _ = signal_tx.try_send(SignalEvent::StreamStop);
@@ -1612,149 +1682,301 @@ fn teardown_ingest(
 // Dedicated OS-thread egress shard with its own UDP socket (zero Tokio overhead)
 // ============================================================================
 
-fn run_egress_shard(
+struct EgressShard {
     shard_id: usize,
-    rx: std_mpsc::Receiver<ShardMsg>,
     socket: std::net::UdpSocket,
-    mut bound: BoundCandidates,
+    bound: BoundCandidates,
     counters: Arc<ShardCounters>,
     pli_tx: mpsc::Sender<()>,
     dtls_cert: Option<DtlsCert>,
-) {
-    let mut viewers: BTreeMap<String, ViewerSession> = BTreeMap::new();
-    let mut addr_to_viewer: HashMap<SocketAddr, String> = HashMap::new();
-    let mut pacer = ShardPacer::new(Instant::now());
-    let mut udp_buf = vec![0u8; 2048];
-    let mut congested = false;
+    chat_tx: mpsc::Sender<ChatEvent>,
+    viewers: BTreeMap<String, ViewerSession>,
+    addr_to_viewer: HashMap<SocketAddr, String>,
+    pacer: ShardPacer,
+    udp_buf: Vec<u8>,
+    congested: bool,
+    stream_started_at: Option<Instant>,
+    total_viewers: usize,
+}
 
-    loop {
-        if viewers.is_empty() {
-            // 0% CPU when idle: block until a viewer or control message arrives.
-            match rx.recv() {
-                Ok(msg) => {
-                    if !handle_shard_msg(
-                        shard_id,
-                        msg,
-                        &mut viewers,
-                        &mut addr_to_viewer,
-                        &mut pacer,
-                        &mut congested,
-                        &socket,
-                        &mut bound,
-                        &counters,
-                        &pli_tx,
-                        dtls_cert.as_ref(),
-                    ) {
-                        break;
-                    }
-                    for _ in 1..MAX_SHARD_BATCH {
-                        match rx.try_recv() {
-                            Ok(m) => {
-                                if !handle_shard_msg(
-                                    shard_id,
-                                    m,
-                                    &mut viewers,
-                                    &mut addr_to_viewer,
-                                    &mut pacer,
-                                    &mut congested,
-                                    &socket,
-                                    &mut bound,
-                                    &counters,
-                                    &pli_tx,
-                                    dtls_cert.as_ref(),
-                                ) {
-                                    return;
-                                }
+impl EgressShard {
+    fn run(mut self, rx: std_mpsc::Receiver<ShardMsg>) {
+        loop {
+            let first = if self.viewers.is_empty() {
+                // 0% CPU when idle: block until a viewer or control message arrives.
+                match rx.recv() {
+                    Ok(msg) => Some(msg),
+                    Err(_) => break,
+                }
+            } else {
+                let now = Instant::now();
+                let deadline = compute_shard_deadline(now, &self.viewers, &self.pacer);
+                let wait = deadline
+                    .saturating_duration_since(now)
+                    .min(SHARD_UDP_POLL_CAP);
+
+                match rx.recv_timeout(wait) {
+                    Ok(msg) => Some(msg),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            };
+
+            if let Some(msg) = first {
+                if !self.handle_msg(msg) {
+                    break;
+                }
+                for _ in 1..MAX_SHARD_BATCH {
+                    match rx.try_recv() {
+                        Ok(m) => {
+                            if !self.handle_msg(m) {
+                                return;
                             }
-                            Err(TryRecvError::Empty) => break,
-                            Err(TryRecvError::Disconnected) => return,
                         }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => return,
                     }
                 }
-                Err(_) => break,
             }
-        } else {
+
+            if self.viewers.is_empty() {
+                continue;
+            }
+
+            // Drain incoming viewer STUN/DTLS/RTCP/NACK packets directly on this shard's socket.
+            drain_shard_udp(
+                Instant::now(),
+                &self.socket,
+                &mut self.udp_buf,
+                &self.bound,
+                &mut self.viewers,
+                &mut self.addr_to_viewer,
+                &mut self.pacer,
+                &self.counters,
+                &self.pli_tx,
+            );
+
+            // Drive due viewer timeouts and reap closed/timed-out sessions on every pass so
+            // continuous RTP traffic can never starve timeouts or leak closed sessions.
+            tick_and_reap_viewers(
+                Instant::now(),
+                &mut self.viewers,
+                &mut self.addr_to_viewer,
+                &mut self.pacer,
+                &self.socket,
+                self.bound.is_dual_stack,
+                &self.counters,
+                &self.pli_tx,
+            );
+
+            // Push initial viewer count + stream uptime once a viewer's player channel opens.
             let now = Instant::now();
-            let deadline = compute_shard_deadline(now, &viewers, &pacer);
-            let wait = deadline
-                .saturating_duration_since(now)
-                .min(SHARD_UDP_POLL_CAP);
-
-            match rx.recv_timeout(wait) {
-                Ok(msg) => {
-                    if !handle_shard_msg(
-                        shard_id,
-                        msg,
-                        &mut viewers,
-                        &mut addr_to_viewer,
-                        &mut pacer,
-                        &mut congested,
-                        &socket,
-                        &mut bound,
-                        &counters,
-                        &pli_tx,
-                        dtls_cert.as_ref(),
-                    ) {
-                        break;
-                    }
-                    for _ in 1..MAX_SHARD_BATCH {
-                        match rx.try_recv() {
-                            Ok(m) => {
-                                if !handle_shard_msg(
-                                    shard_id,
-                                    m,
-                                    &mut viewers,
-                                    &mut addr_to_viewer,
-                                    &mut pacer,
-                                    &mut congested,
-                                    &socket,
-                                    &mut bound,
-                                    &counters,
-                                    &pli_tx,
-                                    dtls_cert.as_ref(),
-                                ) {
-                                    return;
-                                }
-                            }
-                            Err(TryRecvError::Empty) => break,
-                            Err(TryRecvError::Disconnected) => return,
-                        }
-                    }
+            let mut initial_payload: Option<String> = None;
+            for v in self.viewers.values_mut() {
+                if v.player_channel.is_some()
+                    && !v.player_stats_sent
+                    && v.connected
+                    && v.rtc.is_alive()
+                {
+                    let payload = initial_payload.get_or_insert_with(|| {
+                        format_player_stats(self.total_viewers.max(1), self.stream_started_at, now)
+                    });
+                    send_viewer_channel(
+                        now,
+                        v,
+                        v.player_channel,
+                        payload,
+                        &mut self.pacer,
+                        &self.socket,
+                        self.bound.is_dual_stack,
+                        &self.counters,
+                    );
+                    v.player_stats_sent = true;
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+    }
 
-        if viewers.is_empty() {
-            continue;
+    fn handle_msg(&mut self, msg: ShardMsg) -> bool {
+        match msg {
+            ShardMsg::Rtp(pkt) => {
+                fanout_rtp_shard(
+                    Instant::now(),
+                    &pkt,
+                    &mut self.viewers,
+                    &mut self.pacer,
+                    self.congested,
+                    &self.socket,
+                    self.bound.is_dual_stack,
+                    &self.counters,
+                    &self.pli_tx,
+                );
+                true
+            }
+            ShardMsg::AddViewer {
+                viewer_id,
+                sdp,
+                paused,
+                video_spec,
+                reply,
+            } => {
+                // An idle shard sees no traffic, so its NAT pinhole may have expired (or startup STUN
+                // may have failed); re-probe STUN before advertising the cached srflx candidate.
+                if self.viewers.is_empty()
+                    && self.bound.stun_target.is_some()
+                    && self
+                        .bound
+                        .last_stun_refresh
+                        .is_none_or(|t| t.elapsed() >= STUN_REFRESH_AGE)
+                {
+                    refresh_srflx_on_idle(
+                        &self.socket,
+                        &mut self.bound,
+                        Duration::from_millis(800),
+                    );
+                }
+                let res = build_viewer_session(
+                    Instant::now(),
+                    viewer_id.clone(),
+                    sdp,
+                    video_spec,
+                    &self.bound,
+                    self.dtls_cert.as_ref(),
+                    &mut self.pacer,
+                    &self.socket,
+                    &self.counters,
+                );
+                match res {
+                    Ok((mut viewer, answer_sdp)) => {
+                        viewer.media_paused = paused;
+                        viewer.chat_tx = Some(self.chat_tx.clone());
+                        if let Some(mut old) = self.viewers.insert(viewer_id.clone(), viewer) {
+                            if let Some(addr) = old.remote_addr {
+                                remove_addr_mapping(&mut self.addr_to_viewer, addr, &old.id);
+                                self.pacer.drop_dest(addr);
+                            }
+                            if let Some((orig, latched)) = old.latched_addr {
+                                self.pacer.drop_dest(orig);
+                                self.pacer.drop_dest(latched);
+                            }
+                            close_viewer(&mut old, &self.socket, self.bound.is_dual_stack);
+                            if let Some(tx) = &old.chat_tx {
+                                let _ = tx.try_send(ChatEvent::Closed {
+                                    viewer_id: old.id.clone(),
+                                });
+                            }
+                            // Undo extra pre-increment when replacing an existing viewer_id.
+                            self.counters.viewers.fetch_sub(1, Ordering::Relaxed);
+                            sync_shard_stats(&self.viewers, &mut self.pacer, &self.counters);
+                        }
+                        debug!(
+                            viewer = %viewer_id,
+                            shard = self.shard_id,
+                            shard_viewers = self.viewers.len(),
+                            "Viewer offer accepted"
+                        );
+                        let _ = reply.send(Ok(answer_sdp));
+                    }
+                    Err(e) => {
+                        self.counters.viewers.fetch_sub(1, Ordering::Relaxed);
+                        let _ = reply.send(Err(e));
+                    }
+                }
+                true
+            }
+            ShardMsg::SetCongested(new_congested) => {
+                self.congested = new_congested;
+                self.pacer.set_congested(new_congested);
+                true
+            }
+            ShardMsg::StreamStarted(started_at) => {
+                self.stream_started_at = started_at;
+                if started_at.is_none() {
+                    self.total_viewers = 0;
+                }
+                true
+            }
+            ShardMsg::ViewerCount(count) => {
+                self.total_viewers = count;
+                let now = Instant::now();
+                let payload = format_player_stats(count, self.stream_started_at, now);
+                for v in self.viewers.values_mut() {
+                    if v.player_channel.is_some() {
+                        send_viewer_channel(
+                            now,
+                            v,
+                            v.player_channel,
+                            &payload,
+                            &mut self.pacer,
+                            &self.socket,
+                            self.bound.is_dual_stack,
+                            &self.counters,
+                        );
+                        v.player_stats_sent = true;
+                    }
+                }
+                true
+            }
+            ShardMsg::ChatBroadcast(payload) => {
+                let now = Instant::now();
+                for v in self.viewers.values_mut() {
+                    send_viewer_channel(
+                        now,
+                        v,
+                        v.chat_channel,
+                        &payload,
+                        &mut self.pacer,
+                        &self.socket,
+                        self.bound.is_dual_stack,
+                        &self.counters,
+                    );
+                }
+                true
+            }
+            ShardMsg::ChatSend { viewer_id, payload } => {
+                if let Some(v) = self.viewers.get_mut(&viewer_id) {
+                    send_viewer_channel(
+                        Instant::now(),
+                        v,
+                        v.chat_channel,
+                        &payload,
+                        &mut self.pacer,
+                        &self.socket,
+                        self.bound.is_dual_stack,
+                        &self.counters,
+                    );
+                }
+                true
+            }
+            ShardMsg::ClearViewers => {
+                let removed = self.viewers.len();
+                for (_, mut v) in std::mem::take(&mut self.viewers) {
+                    close_viewer(&mut v, &self.socket, self.bound.is_dual_stack);
+                    if let Some(tx) = &v.chat_tx {
+                        let _ = tx.try_send(ChatEvent::Closed {
+                            viewer_id: v.id.clone(),
+                        });
+                    }
+                }
+                self.addr_to_viewer.clear();
+                self.pacer.set_viewer_count(0);
+                if removed > 0 {
+                    self.counters.viewers.fetch_sub(removed, Ordering::Relaxed);
+                }
+                self.counters.connected_viewers.store(0, Ordering::Relaxed);
+                self.counters.set_peer_stats(None, None, None, 0);
+                self.congested = false;
+                true
+            }
+            ShardMsg::Shutdown => {
+                for (_, mut v) in std::mem::take(&mut self.viewers) {
+                    close_viewer(&mut v, &self.socket, self.bound.is_dual_stack);
+                }
+                self.addr_to_viewer.clear();
+                self.counters.reset();
+                false
+            }
         }
-
-        // Drain incoming viewer STUN/DTLS/RTCP/NACK packets directly on this shard's socket.
-        drain_shard_udp(
-            Instant::now(),
-            &socket,
-            &mut udp_buf,
-            &bound,
-            &mut viewers,
-            &mut addr_to_viewer,
-            &mut pacer,
-            &counters,
-            &pli_tx,
-        );
-
-        // Drive due viewer timeouts and reap closed/timed-out sessions on every pass so
-        // continuous RTP traffic can never starve timeouts or leak closed sessions.
-        tick_and_reap_viewers(
-            Instant::now(),
-            &mut viewers,
-            &mut addr_to_viewer,
-            &mut pacer,
-            &socket,
-            bound.is_dual_stack,
-            &counters,
-            &pli_tx,
-        );
     }
 }
 
@@ -1806,6 +2028,11 @@ pub(crate) fn tick_and_reap_viewers<S: UdpTransport>(
                 }
                 if v.rtc.is_alive() {
                     close_viewer(&mut v, socket, is_dual_stack);
+                }
+                if let Some(tx) = &v.chat_tx {
+                    let _ = tx.try_send(ChatEvent::Closed {
+                        viewer_id: id.clone(),
+                    });
                 }
             }
             if was_connected {
@@ -1941,124 +2168,6 @@ pub(crate) fn drain_shard_udp<S: UdpTransport>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_shard_msg(
-    shard_id: usize,
-    msg: ShardMsg,
-    viewers: &mut BTreeMap<String, ViewerSession>,
-    addr_to_viewer: &mut HashMap<SocketAddr, String>,
-    pacer: &mut ShardPacer,
-    congested: &mut bool,
-    socket: &std::net::UdpSocket,
-    bound: &mut BoundCandidates,
-    counters: &ShardCounters,
-    pli_tx: &mpsc::Sender<()>,
-    dtls_cert: Option<&DtlsCert>,
-) -> bool {
-    match msg {
-        ShardMsg::Rtp(pkt) => {
-            fanout_rtp_shard(
-                Instant::now(),
-                &pkt,
-                viewers,
-                pacer,
-                *congested,
-                socket,
-                bound.is_dual_stack,
-                counters,
-                pli_tx,
-            );
-            true
-        }
-        ShardMsg::AddViewer {
-            viewer_id,
-            sdp,
-            video_spec,
-            reply,
-        } => {
-            // An idle shard sees no traffic, so its NAT pinhole may have expired (or startup STUN
-            // may have failed); re-probe STUN before advertising the cached srflx candidate.
-            if viewers.is_empty()
-                && bound.stun_target.is_some()
-                && bound
-                    .last_stun_refresh
-                    .is_none_or(|t| t.elapsed() >= STUN_REFRESH_AGE)
-            {
-                refresh_srflx_on_idle(socket, bound, Duration::from_millis(800));
-            }
-            let res = build_viewer_session(
-                Instant::now(),
-                viewer_id.clone(),
-                sdp,
-                video_spec,
-                bound,
-                dtls_cert,
-                pacer,
-                socket,
-                counters,
-            );
-            match res {
-                Ok((viewer, answer_sdp)) => {
-                    if let Some(mut old) = viewers.insert(viewer_id.clone(), viewer) {
-                        if let Some(addr) = old.remote_addr {
-                            remove_addr_mapping(addr_to_viewer, addr, &old.id);
-                            pacer.drop_dest(addr);
-                        }
-                        if let Some((orig, latched)) = old.latched_addr {
-                            pacer.drop_dest(orig);
-                            pacer.drop_dest(latched);
-                        }
-                        close_viewer(&mut old, socket, bound.is_dual_stack);
-                        // Undo extra pre-increment when replacing an existing viewer_id.
-                        counters.viewers.fetch_sub(1, Ordering::Relaxed);
-                        sync_shard_stats(viewers, pacer, counters);
-                    }
-                    debug!(
-                        viewer = %viewer_id,
-                        shard = shard_id,
-                        shard_viewers = viewers.len(),
-                        "Viewer offer accepted"
-                    );
-                    let _ = reply.send(Ok(answer_sdp));
-                }
-                Err(e) => {
-                    counters.viewers.fetch_sub(1, Ordering::Relaxed);
-                    let _ = reply.send(Err(e));
-                }
-            }
-            true
-        }
-        ShardMsg::SetCongested(new_congested) => {
-            *congested = new_congested;
-            pacer.set_congested(new_congested);
-            true
-        }
-        ShardMsg::ClearViewers => {
-            let removed = viewers.len();
-            for (_, mut v) in std::mem::take(viewers) {
-                close_viewer(&mut v, socket, bound.is_dual_stack);
-            }
-            addr_to_viewer.clear();
-            pacer.set_viewer_count(0);
-            if removed > 0 {
-                counters.viewers.fetch_sub(removed, Ordering::Relaxed);
-            }
-            counters.connected_viewers.store(0, Ordering::Relaxed);
-            counters.set_peer_stats(None, None, None, 0);
-            *congested = false;
-            true
-        }
-        ShardMsg::Shutdown => {
-            for (_, mut v) in std::mem::take(viewers) {
-                close_viewer(&mut v, socket, bound.is_dual_stack);
-            }
-            addr_to_viewer.clear();
-            counters.reset();
-            false
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_viewer_session<S: UdpTransport>(
     now: Instant,
     viewer_id: String,
@@ -2162,6 +2271,12 @@ pub(crate) fn build_viewer_session<S: UdpTransport>(
         last_loss: None,
         rtx_enabled: bound.rtx_enabled,
         latched_addr: None,
+        media_paused: false,
+        awaiting_keyframe: true,
+        chat_channel: None,
+        player_channel: None,
+        player_stats_sent: false,
+        chat_tx: None,
     };
 
     let _ = viewer.rtc.handle_input(Input::Timeout(now));
@@ -2195,8 +2310,19 @@ pub(crate) fn fanout_rtp_shard<S: UdpTransport>(
     let mut stats_dirty = false;
 
     for v in viewers.values_mut() {
-        if !v.connected || !v.rtc.is_alive() {
+        if !v.connected || !v.rtc.is_alive() || v.media_paused {
             continue;
+        }
+        if v.awaiting_keyframe && v.video_mid.is_some() {
+            if !pkt.is_video || !pkt.is_keyframe_start {
+                continue;
+            }
+            v.awaiting_keyframe = false;
+            if let Some(cid) = v.player_channel
+                && let Some(mut ch) = v.rtc.channel(cid)
+            {
+                let _ = ch.write(false, br#"{"resumed":true}"#);
+            }
         }
         let (mid_opt, pt_opt, seq_counter) = if pkt.is_video {
             (v.video_mid, v.video_pt, &mut v.video_seq)
@@ -2276,8 +2402,10 @@ pub(crate) fn drain_viewer<S: UdpTransport>(
             Ok(Output::Event(ev)) => match ev {
                 Event::Connected => {
                     v.connected = true;
-                    want_pli = true;
-                    counters.force_pli.store(true, Ordering::Relaxed);
+                    if !v.media_paused {
+                        want_pli = true;
+                        counters.force_pli.store(true, Ordering::Relaxed);
+                    }
                     dirty = true;
                     info!(viewer = %v.id, "Viewer connected");
                 }
@@ -2303,7 +2431,9 @@ pub(crate) fn drain_viewer<S: UdpTransport>(
                     }
                 }
                 Event::KeyframeRequest(_) => {
-                    want_pli = true;
+                    if !v.media_paused {
+                        want_pli = true;
+                    }
                 }
                 Event::PeerStats(stats) => {
                     v.last_rtt = stats.rtt.or_else(|| {
@@ -2317,6 +2447,57 @@ pub(crate) fn drain_viewer<S: UdpTransport>(
                     }
                     dirty = true;
                 }
+                Event::ChannelOpen(cid, label) => {
+                    if label == CHAT_CHANNEL_LABEL {
+                        v.chat_channel = Some(cid);
+                        if let Some(tx) = &v.chat_tx {
+                            let _ = tx.try_send(ChatEvent::Open {
+                                viewer_id: v.id.clone(),
+                            });
+                        }
+                    } else if label == PLAYER_CHANNEL_LABEL {
+                        v.player_channel = Some(cid);
+                        v.player_stats_sent = false;
+                    }
+                }
+                Event::ChannelData(data) => {
+                    if v.player_channel == Some(data.id) && !data.binary {
+                        if let Some(paused) = parse_player_control(&data.data)
+                            && v.media_paused != paused
+                        {
+                            v.media_paused = paused;
+                            dirty = true;
+                            if !paused {
+                                if v.video_mid.is_some() {
+                                    v.awaiting_keyframe = true;
+                                    want_pli = true;
+                                    counters.force_pli.store(true, Ordering::Relaxed);
+                                } else if let Some(cid) = v.player_channel
+                                    && let Some(mut ch) = v.rtc.channel(cid)
+                                {
+                                    let _ = ch.write(false, br#"{"resumed":true}"#);
+                                }
+                            }
+                            debug!(viewer = %v.id, paused, "Viewer media state updated");
+                        }
+                    } else if v.chat_channel == Some(data.id)
+                        && !data.binary
+                        && let Some(tx) = &v.chat_tx
+                    {
+                        let _ = tx.try_send(ChatEvent::Message {
+                            viewer_id: v.id.clone(),
+                            data: data.data,
+                        });
+                    }
+                }
+                Event::ChannelClose(cid) => {
+                    if v.chat_channel == Some(cid) {
+                        v.chat_channel = None;
+                    } else if v.player_channel == Some(cid) {
+                        v.player_channel = None;
+                        v.player_stats_sent = false;
+                    }
+                }
                 _ => {}
             },
             Err(e) => {
@@ -2327,6 +2508,41 @@ pub(crate) fn drain_viewer<S: UdpTransport>(
     }
 
     (want_pli, dirty)
+}
+
+fn format_player_stats(viewers: usize, started_at: Option<Instant>, now: Instant) -> String {
+    match started_at {
+        Some(t) => format!(
+            r#"{{"viewers":{},"uptimeMs":{}}}"#,
+            viewers,
+            now.saturating_duration_since(t).as_millis()
+        ),
+        None => format!(r#"{{"viewers":{}}}"#, viewers),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_viewer_channel<S: UdpTransport>(
+    now: Instant,
+    v: &mut ViewerSession,
+    channel: Option<ChannelId>,
+    payload: &str,
+    pacer: &mut ShardPacer,
+    socket: &S,
+    is_dual_stack: bool,
+    counters: &ShardCounters,
+) {
+    let Some(cid) = channel else {
+        return;
+    };
+    if !v.connected || !v.rtc.is_alive() {
+        return;
+    }
+    if let Some(mut ch) = v.rtc.channel(cid) {
+        let _ = ch.write(false, payload.as_bytes());
+    }
+    let _ = v.rtc.handle_input(Input::Timeout(now));
+    let _ = drain_viewer(now, v, pacer, socket, is_dual_stack, counters);
 }
 
 pub(crate) fn close_viewer<S: UdpTransport>(
@@ -2373,7 +2589,12 @@ pub(crate) fn sync_shard_stats(
         .values()
         .filter(|v| v.connected && v.rtc.is_alive())
         .count();
-    let live = || viewers.values().filter(|v| v.connected && v.rtc.is_alive());
+    let live = || {
+        viewers
+            .values()
+            .filter(|v| v.connected && v.rtc.is_alive() && !v.media_paused)
+    };
+    let active_media = live().count();
     let max_rtt = live().filter_map(|v| v.last_rtt).max();
     let max_rtt_delta = live()
         .filter_map(|v| Some(v.last_rtt?.saturating_sub(v.min_rtt?)))
@@ -2382,11 +2603,110 @@ pub(crate) fn sync_shard_stats(
     let congested = live()
         .filter(|v| is_viewer_congested(v.last_rtt, v.min_rtt, v.last_loss))
         .count();
-    pacer.set_viewer_count(connected);
+    pacer.set_viewer_count(active_media);
     counters
         .connected_viewers
         .store(connected, Ordering::Relaxed);
     counters.set_peer_stats(max_rtt, max_rtt_delta, max_loss, congested);
+}
+
+#[cfg(any(feature = "whip", test))]
+fn is_rtp_keyframe_start(codec: Option<Codec>, payload: &[u8]) -> bool {
+    let Some(&b0) = payload.first() else {
+        return false;
+    };
+    match codec {
+        Some(Codec::H264) => match b0 & 0x1F {
+            5 | 7 => true,
+            24 => {
+                // STAP-A: sequence of [u16 len, nal...]
+                let mut pos = 1;
+                while pos + 2 < payload.len() {
+                    let len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
+                    pos += 2;
+                    if len == 0 || pos + len > payload.len() {
+                        break;
+                    }
+                    if matches!(payload[pos] & 0x1F, 5 | 7) {
+                        return true;
+                    }
+                    pos += len;
+                }
+                false
+            }
+            28 => payload.len() >= 2 && (payload[1] & 0x80) != 0 && (payload[1] & 0x1F) == 5,
+            _ => false,
+        },
+        Some(Codec::H265) => {
+            if payload.len() < 2 {
+                return false;
+            }
+            match (b0 >> 1) & 0x3F {
+                16..=21 | 32 | 33 => true,
+                48 => {
+                    // Aggregation Packet (AP): sequence of [u16 len, nal...]
+                    let mut pos = 2;
+                    while pos + 2 < payload.len() {
+                        let len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
+                        pos += 2;
+                        if len < 2 || pos + len > payload.len() {
+                            break;
+                        }
+                        if matches!((payload[pos] >> 1) & 0x3F, 16..=21 | 32 | 33) {
+                            return true;
+                        }
+                        pos += len;
+                    }
+                    false
+                }
+                49 => {
+                    payload.len() >= 3
+                        && (payload[2] & 0x80) != 0
+                        && matches!(payload[2] & 0x3F, 16..=21)
+                }
+                _ => false,
+            }
+        }
+        Some(Codec::Av1) => (b0 & 0x88) == 0x08,
+        Some(Codec::Vp8) => {
+            // S=1 (0x10) and PID=0 (0x07 == 0)
+            if (b0 & 0x17) != 0x10 {
+                return false;
+            }
+            let mut pos = 1;
+            if (b0 & 0x80) != 0 {
+                let Some(&ext) = payload.get(pos) else {
+                    return false;
+                };
+                pos += 1;
+                if (ext & 0x80) != 0 {
+                    let Some(&pic) = payload.get(pos) else {
+                        return false;
+                    };
+                    pos += if (pic & 0x80) != 0 { 2 } else { 1 };
+                }
+                if (ext & 0x40) != 0 {
+                    pos += 1;
+                }
+                if (ext & 0x30) != 0 {
+                    pos += 1;
+                }
+            }
+            payload.get(pos).is_some_and(|&p| (p & 0x01) == 0)
+        }
+        Some(Codec::Vp9) => (b0 & 0x48) == 0x08,
+        _ => true,
+    }
+}
+
+fn parse_player_control(data: &[u8]) -> Option<bool> {
+    #[derive(serde::Deserialize)]
+    struct PlayerControl {
+        paused: bool,
+    }
+    serde_json::from_slice::<PlayerControl>(data)
+        .ok()
+        .map(|m| m.paused)
 }
 
 fn negotiated_param(rtc: &Rtc, mid: Mid) -> Option<PayloadParams> {
@@ -2805,6 +3125,7 @@ mod tests {
         let (pli_tx, _pli_rx) = mpsc::channel(4);
         let pkt = SharedRtp {
             is_video: true,
+            is_keyframe_start: true,
             timestamp: 90_000,
             wall_time: Instant::now(),
             marker: true,
@@ -3200,5 +3521,60 @@ mod tests {
         assert!(!pacer.congested);
         assert!(!pacer.rate_initialized);
         assert_eq!(pacer.rate_bps, PACER_MIN_RATE_BPS);
+    }
+
+    #[test]
+    fn rtp_keyframe_start_detection_across_codecs() {
+        // H.264: SPS (7), IDR (5), STAP-A with SPS, FU-A start IDR vs non-IDR / continuation.
+        assert!(is_rtp_keyframe_start(Some(Codec::H264), &[0x67, 0x64]));
+        assert!(is_rtp_keyframe_start(Some(Codec::H264), &[0x65, 0x88]));
+        assert!(!is_rtp_keyframe_start(Some(Codec::H264), &[0x41, 0x9A]));
+        assert!(is_rtp_keyframe_start(
+            Some(Codec::H264),
+            &[24, 0, 2, 0x67, 0x64, 0, 2, 0x68, 0xEE]
+        ));
+        assert!(is_rtp_keyframe_start(
+            Some(Codec::H264),
+            &[0x7C, 0x80 | 5, 0xAA]
+        ));
+        assert!(!is_rtp_keyframe_start(Some(Codec::H264), &[0x7C, 5, 0xAA]));
+        assert!(!is_rtp_keyframe_start(
+            Some(Codec::H264),
+            &[0x7C, 0x80 | 1, 0xAA]
+        ));
+
+        // H.265: VPS (32), SPS (33), IDR_W_RADL (19), FU start IDR vs TRAIL_R (1) / continuation.
+        assert!(is_rtp_keyframe_start(Some(Codec::H265), &[32 << 1, 0x01]));
+        assert!(is_rtp_keyframe_start(Some(Codec::H265), &[33 << 1, 0x01]));
+        assert!(is_rtp_keyframe_start(Some(Codec::H265), &[19 << 1, 0x01]));
+        assert!(!is_rtp_keyframe_start(Some(Codec::H265), &[1 << 1, 0x01]));
+        assert!(is_rtp_keyframe_start(
+            Some(Codec::H265),
+            &[49 << 1, 0x01, 0x80 | 19]
+        ));
+        assert!(!is_rtp_keyframe_start(
+            Some(Codec::H265),
+            &[49 << 1, 0x01, 19]
+        ));
+
+        // AV1: Z=0 && N=1 vs Z=1 or N=0.
+        assert!(is_rtp_keyframe_start(Some(Codec::Av1), &[0x18, 0x08]));
+        assert!(!is_rtp_keyframe_start(Some(Codec::Av1), &[0x10, 0x08]));
+        assert!(!is_rtp_keyframe_start(Some(Codec::Av1), &[0x98, 0x08]));
+
+        // VP8: S=1, PID=0, P=0 (keyframe) vs P=1 (interframe) or X+15-bit PictureID.
+        assert!(is_rtp_keyframe_start(Some(Codec::Vp8), &[0x10, 0x00]));
+        assert!(!is_rtp_keyframe_start(Some(Codec::Vp8), &[0x10, 0x01]));
+        assert!(is_rtp_keyframe_start(
+            Some(Codec::Vp8),
+            &[0x90, 0x80, 0x80, 0x01, 0x00]
+        ));
+
+        // VP9: B=1, P=0 (keyframe) vs P=1 (interframe).
+        assert!(is_rtp_keyframe_start(Some(Codec::Vp9), &[0x08]));
+        assert!(!is_rtp_keyframe_start(Some(Codec::Vp9), &[0x48]));
+
+        // Unknown codec falls back to true so forwarding never stalls.
+        assert!(is_rtp_keyframe_start(None, &[0x00]));
     }
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QWidget>
+#include <QCheckBox>
 #include <QElapsedTimer>
 #include <QLabel>
 #include <QPushButton>
@@ -29,6 +30,7 @@ private slots:
     void onToggleStream();
     void onCopyLink();
     void onRegenerateToken();
+    void onToggleDiscordActivity(bool checked);
     void onPollMetrics();
     void onOutputStopped();
 
@@ -52,7 +54,10 @@ private:
     std::string viewerUrl_;
     std::string mqttUrl_;
     std::string stunServer_;
+    std::string discordAppId_;
     bool setupCompleted_ = false;
+    bool discordActivity_ = false;
+    bool discordActivityWarned_ = false;
 
     TiwiEngine *engine_ = nullptr;
     obs_output_t *output_ = nullptr;
@@ -77,5 +82,6 @@ private:
     QPushButton *regenBtn_ = nullptr;
     QPushButton *toggleBtn_ = nullptr;
     QPushButton *copyLinkBtn_ = nullptr;
+    QCheckBox *discordCheck_ = nullptr;
     QTimer *pollTimer_ = nullptr;
 };
