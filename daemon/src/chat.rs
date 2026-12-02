@@ -8,7 +8,6 @@ use tracing::{debug, warn};
 
 pub(crate) const CHAT_CHANNEL_LABEL: &str = "chat";
 const MAX_MESSAGE_CHARS: usize = 500;
-const MAX_MESSAGE_LINES: usize = 5;
 const MAX_CONSECUTIVE_COMBINING: usize = 2;
 const MAX_RAW_PACKET_BYTES: usize = 4096;
 const MAX_GUEST_NAME_LEN: usize = 15;
@@ -154,26 +153,21 @@ fn is_combining_mark(c: char) -> bool {
     )
 }
 
-/// Sanitizes a chat message using Twitch-style rules while preserving multiline breaks:
-/// - Normalizes CRLF/CR to LF.
+/// Sanitizes a chat message using Twitch-style single-line rules:
 /// - Strips control, bidi-override, tag, and invisible filler characters.
 /// - Caps consecutive combining marks to prevent Zalgo overflow.
-/// - Collapses horizontal whitespace to single ASCII spaces and trims each line.
-/// - Trims leading/trailing empty lines and collapses runs of blank lines to at most one.
+/// - Collapses all whitespace (including newlines and tabs) to single ASCII spaces and trims.
 fn sanitize_message_text(raw: &str) -> String {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut cleaned = String::with_capacity(normalized.len());
+    let mut out = String::with_capacity(raw.len());
     let mut combining_run = 0usize;
+    let mut pending_space = false;
 
-    for c in normalized.chars() {
-        if c == '\n' {
+    for c in raw.chars() {
+        if matches!(c, '\n' | '\r' | '\t') || (c.is_whitespace() && !c.is_control()) {
             combining_run = 0;
-            cleaned.push('\n');
-            continue;
-        }
-        if c == '\t' || (c.is_whitespace() && !c.is_control()) {
-            combining_run = 0;
-            cleaned.push(' ');
+            if !out.is_empty() {
+                pending_space = true;
+            }
             continue;
         }
         if c.is_control() || is_disallowed_invisible(c) {
@@ -187,50 +181,20 @@ fn sanitize_message_text(raw: &str) -> String {
         } else {
             combining_run = 0;
         }
-        cleaned.push(c);
-    }
-
-    let mut lines: Vec<String> = Vec::new();
-    let mut prev_empty = false;
-
-    for raw_line in cleaned.split('\n') {
-        let mut line = String::with_capacity(raw_line.len());
-        let mut prev_space = false;
-        for c in raw_line.trim().chars() {
-            if c == ' ' {
-                if !prev_space {
-                    line.push(' ');
-                    prev_space = true;
-                }
-            } else {
-                line.push(c);
-                prev_space = false;
-            }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
         }
-
-        if line.is_empty() {
-            if !lines.is_empty() && !prev_empty {
-                lines.push(line);
-                prev_empty = true;
-            }
-        } else {
-            lines.push(line);
-            prev_empty = false;
-        }
+        out.push(c);
     }
 
-    while lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-
-    let joined = lines.join("\n");
-    if joined
+    if out
         .chars()
         .all(|c| c.is_whitespace() || c == '\u{200D}' || c == '\u{FE0F}')
     {
         return String::new();
     }
-    joined
+    out
 }
 
 fn now_epoch_ms() -> i64 {
@@ -529,13 +493,6 @@ impl ChatHub {
                         None,
                     )));
                 }
-                if text.split('\n').count() > MAX_MESSAGE_LINES {
-                    return MessageOutcome::Done(Some(Self::error_out(
-                        viewer_id,
-                        "too_many_lines",
-                        None,
-                    )));
-                }
                 if text.chars().count() > MAX_MESSAGE_CHARS {
                     return MessageOutcome::Done(Some(Self::error_out(
                         viewer_id,
@@ -800,7 +757,7 @@ mod tests {
         };
         assert!(json.contains("\"type\":\"msg\""));
         assert!(json.contains("\"name\":\"Alice\""));
-        assert!(json.contains("\"text\":\"hello\\nworld\""));
+        assert!(json.contains("\"text\":\"hello world\""));
 
         // Cooldown blocks immediate second message from v1
         let out = handle_done(
@@ -846,7 +803,7 @@ mod tests {
             panic!("expected history send");
         };
         assert!(payload.contains("\"type\":\"history\""));
-        assert!(payload.contains("hello\\nworld"));
+        assert!(payload.contains("hello world"));
     }
 
     #[test]
@@ -929,10 +886,10 @@ mod tests {
     }
 
     #[test]
-    fn sanitizes_twitch_style_multiline() {
+    fn sanitizes_twitch_style_message() {
         assert_eq!(
             sanitize_message_text("  hello   world \r\n\r\n\r\n  line\t2  \n\n"),
-            "hello world\n\nline 2"
+            "hello world line 2"
         );
         // Invisible filler / bidi spam collapses to empty
         assert_eq!(sanitize_message_text("\u{200B}\u{3164}\u{202E}   "), "");
@@ -941,22 +898,6 @@ mod tests {
             sanitize_message_text("a\u{0300}\u{0301}\u{0302}\u{0303}b"),
             "a\u{0300}\u{0301}b"
         );
-    }
-
-    #[test]
-    fn enforces_max_lines() {
-        let mut hub = ChatHub::new();
-        let out = handle_done(
-            &mut hub,
-            "v1",
-            br#"{"type":"msg","text":"1\n2\n3\n4\n5\n6","guest":"Bob"}"#,
-            Instant::now(),
-        )
-        .unwrap();
-        let ChatOut::Send { payload, .. } = out else {
-            panic!("expected error");
-        };
-        assert!(payload.contains("\"code\":\"too_many_lines\""));
     }
 
     #[test]

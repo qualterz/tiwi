@@ -21,7 +21,6 @@ const DISCORD_CLIENT_ID: string =
 
 const IDENTITY_STORAGE_KEY = "tiwi:chat-identity";
 const MAX_MESSAGE_CHARS = 500;
-const MAX_MESSAGE_LINES = 5;
 const MAX_CONSECUTIVE_COMBINING = 2;
 const MAX_GUEST_NAME_LEN = 15;
 const COOLDOWN_MS = 2000;
@@ -31,26 +30,18 @@ const HAS_FINE_POINTER = window.matchMedia(
   "(hover: hover) and (pointer: fine)",
 ).matches;
 
-// Mirrors daemon/src/chat.rs::sanitize_message_text (Twitch-style formatting + multiline).
+// Mirrors daemon/src/chat.rs::sanitize_message_text (Twitch-style single-line formatting).
 const DISALLOWED_INVISIBLE_RE =
   /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u206F\u3164\uFEFF\uFFA0]|\uDB40[\uDC00-\uDC7F]/g;
 const COMBINING_MARK_RE =
   /[\u0300-\u036F\u1AB0-\u1AFF\u1DC0-\u1DFF\u20D0-\u20FF\uFE20-\uFE2F]/;
-const HORIZONTAL_SPACE_RE = /[^\S\n]+/g;
 
 function sanitizeMessageText(raw: string): string {
-  const normalized = raw
-    .replace(/\r\n?/g, "\n")
-    .replace(DISALLOWED_INVISIBLE_RE, "");
+  const stripped = raw.replace(DISALLOWED_INVISIBLE_RE, "");
 
   let cleaned = "";
   let combiningRun = 0;
-  for (const ch of normalized) {
-    if (ch === "\n") {
-      combiningRun = 0;
-      cleaned += "\n";
-      continue;
-    }
+  for (const ch of stripped) {
     if (COMBINING_MARK_RE.test(ch)) {
       combiningRun += 1;
       if (combiningRun > MAX_CONSECUTIVE_COMBINING) continue;
@@ -60,27 +51,9 @@ function sanitizeMessageText(raw: string): string {
     cleaned += ch;
   }
 
-  const lines: string[] = [];
-  let prevEmpty = false;
-  for (const rawLine of cleaned.split("\n")) {
-    const line = rawLine.replace(HORIZONTAL_SPACE_RE, " ").trim();
-    if (!line) {
-      if (lines.length > 0 && !prevEmpty) {
-        lines.push("");
-        prevEmpty = true;
-      }
-    } else {
-      lines.push(line);
-      prevEmpty = false;
-    }
-  }
-  while (lines.length > 0 && lines[lines.length - 1] === "") {
-    lines.pop();
-  }
-
-  const joined = lines.join("\n");
-  if (/^[\s\u200D\uFE0F]*$/.test(joined)) return "";
-  return joined;
+  const collapsed = cleaned.replace(/\s+/g, " ").trim();
+  if (/^[\s\u200D\uFE0F]*$/.test(collapsed)) return "";
+  return collapsed;
 }
 
 // High-visibility toxic neon nickname palette for bg-zinc-950 (#09090b).
@@ -245,8 +218,6 @@ function formatError(code: ChatErrorCode, retryAfterMs?: number): string {
     }
     case "message_too_long":
       return `Message exceeds ${MAX_MESSAGE_CHARS} characters.`;
-    case "too_many_lines":
-      return `Message cannot exceed ${MAX_MESSAGE_LINES} lines.`;
     case "empty_message":
       return "Message cannot be empty.";
     case "discord_auth_failed":
@@ -638,10 +609,6 @@ export function ChatPanel(props: ChatPanelProps) {
     }
     const text = sanitizeMessageText(draft());
     if (!text) return;
-    if (text.split("\n").length > MAX_MESSAGE_LINES) {
-      showTransientError(formatError("too_many_lines"));
-      return;
-    }
     if ([...text].length > MAX_MESSAGE_CHARS) {
       showTransientError(formatError("message_too_long"));
       return;
@@ -796,7 +763,7 @@ export function ChatPanel(props: ChatPanelProps) {
                       </button>
                     </span>
                     <span class="text-white/45">: </span>
-                    <span class="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-white/95">
+                    <span class="break-words [overflow-wrap:anywhere] text-white/95">
                       <For
                         each={parseMessageSegments(msg.text, selfNameLower())}
                       >

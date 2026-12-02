@@ -89,7 +89,6 @@ export type ChatErrorCode =
   | "name_taken"
   | "rate_limited"
   | "message_too_long"
-  | "too_many_lines"
   | "empty_message"
   | "discord_auth_failed";
 
