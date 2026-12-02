@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <string>
 
 namespace {
 
@@ -9,6 +10,7 @@ std::atomic<TiwiEngine *> g_active_engine{nullptr};
 
 struct TiwiOutput {
     obs_output_t *output = nullptr;
+    std::atomic<int> dropped_frames{0};
     bool warned_bframes = false;
 };
 
@@ -48,10 +50,13 @@ void tiwi_output_destroy(void *data) {
 bool tiwi_output_start(void *data) {
     auto *ctx = static_cast<TiwiOutput *>(data);
     ctx->warned_bframes = false;
+    ctx->dropped_frames.store(0, std::memory_order_relaxed);
+    obs_output_set_last_error(ctx->output, nullptr);
 
     TiwiEngine *engine = g_active_engine.load(std::memory_order_acquire);
     if (!engine) {
         blog(LOG_ERROR, "[tiwi] Cannot start output: engine not initialized");
+        obs_output_set_last_error(ctx->output, "Tiwi engine is not initialized.");
         return false;
     }
 
@@ -59,12 +64,14 @@ bool tiwi_output_start(void *data) {
         return false;
     }
     if (!obs_output_initialize_encoders(ctx->output, 0)) {
+        obs_output_set_last_error(ctx->output, "Failed to initialize encoders. Check OBS Output settings.");
         return false;
     }
 
     obs_encoder_t *venc = obs_output_get_video_encoder(ctx->output);
     if (!venc) {
         blog(LOG_ERROR, "[tiwi] No video encoder attached");
+        obs_output_set_last_error(ctx->output, "No video encoder attached.");
         return false;
     }
 
@@ -72,6 +79,9 @@ bool tiwi_output_start(void *data) {
     TiwiVideoCodec codec = TIWI_CODEC_H264;
     if (!map_video_codec(codec_str, &codec)) {
         blog(LOG_ERROR, "[tiwi] Unsupported video codec for WebRTC: %s", codec_str ? codec_str : "(null)");
+        const std::string err = std::string("Unsupported video codec '") +
+            (codec_str ? codec_str : "unknown") + "'. Use H.264, HEVC, or AV1.";
+        obs_output_set_last_error(ctx->output, err.c_str());
         return false;
     }
 
@@ -81,6 +91,7 @@ bool tiwi_output_start(void *data) {
 
     if (!tiwi_engine_start_stream(engine, codec, extra_data, extra_size)) {
         blog(LOG_ERROR, "[tiwi] Failed to start Tiwi relay stream");
+        obs_output_set_last_error(ctx->output, "Failed to start Tiwi relay.");
         return false;
     }
 
@@ -97,6 +108,11 @@ void tiwi_output_stop(void *data, uint64_t) {
         tiwi_engine_stop_stream(engine);
     }
     blog(LOG_INFO, "[tiwi] Direct output stopped");
+}
+
+int tiwi_output_get_dropped_frames(void *data) {
+    auto *ctx = static_cast<TiwiOutput *>(data);
+    return ctx->dropped_frames.load(std::memory_order_relaxed);
 }
 
 void tiwi_output_encoded_packet(void *data, struct encoder_packet *packet) {
@@ -116,7 +132,7 @@ void tiwi_output_encoded_packet(void *data, struct encoder_packet *packet) {
         blog(LOG_WARNING, "[tiwi] B-frames detected (pts != dts); set max_b_frames=0 for smooth WebRTC playback");
     }
 
-    tiwi_engine_push_frame(
+    const bool pushed = tiwi_engine_push_frame(
         engine,
         is_video,
         packet->keyframe,
@@ -126,6 +142,9 @@ void tiwi_output_encoded_packet(void *data, struct encoder_packet *packet) {
         packet->data,
         packet->size
     );
+    if (!pushed && is_video) {
+        ctx->dropped_frames.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 } // namespace
@@ -145,6 +164,7 @@ void tiwi_output_register() {
     info.start = tiwi_output_start;
     info.stop = tiwi_output_stop;
     info.encoded_packet = tiwi_output_encoded_packet;
+    info.get_dropped_frames = tiwi_output_get_dropped_frames;
     info.encoded_video_codecs = "h264;hevc;av1";
     info.encoded_audio_codecs = "opus";
     obs_register_output(&info);

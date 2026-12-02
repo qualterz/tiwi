@@ -240,11 +240,13 @@ pub struct TiwiConfig {
 #[repr(C)]
 pub struct TiwiMetrics {
     pub live: bool,
+    pub signaling_connected: bool,
     pub congested: bool,
     pub viewers: u32,
     pub in_kbps: f64,
     pub out_kbps: f64,
     pub rtt_ms: i64,
+    pub rtt_delta_ms: i64,
     pub loss_pct: f32,
     pub codec: [c_char; 16],
 }
@@ -451,11 +453,13 @@ pub unsafe extern "C" fn tiwi_engine_get_metrics(
         let dst = unsafe { &mut *out };
         *dst = TiwiMetrics {
             live: false,
+            signaling_connected: eng.inner.signaling_connected(),
             congested: false,
             viewers: 0,
             in_kbps: 0.0,
             out_kbps: 0.0,
             rtt_ms: -1,
+            rtt_delta_ms: -1,
             loss_pct: 0.0,
             codec: [0; 16],
         };
@@ -466,6 +470,7 @@ pub unsafe extern "C" fn tiwi_engine_get_metrics(
             dst.in_kbps = snap.in_kbps;
             dst.out_kbps = snap.out_kbps;
             dst.rtt_ms = snap.rtt_ms.map(|v| v as i64).unwrap_or(-1);
+            dst.rtt_delta_ms = snap.rtt_delta_ms.map(|v| v as i64).unwrap_or(-1);
             dst.loss_pct = snap.loss_pct;
             let max_len = dst.codec.len() - 1;
             for (slot, &byte) in dst
@@ -559,16 +564,19 @@ mod tests {
 
         let mut metrics = TiwiMetrics {
             live: false,
+            signaling_connected: false,
             congested: false,
             viewers: 0,
             in_kbps: 0.0,
             out_kbps: 0.0,
             rtt_ms: -1,
+            rtt_delta_ms: -1,
             loss_pct: 0.0,
             codec: [0; 16],
         };
         assert!(unsafe { tiwi_engine_get_metrics(engine, &mut metrics) });
         assert!(metrics.live);
+        assert!(!metrics.signaling_connected);
 
         // While streaming, both <ts>.log and <ts>.metrics.jsonl exist with the same timestamp,
         // and metrics are written once per second.

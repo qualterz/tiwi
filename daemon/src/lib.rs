@@ -7,6 +7,8 @@ pub mod whip;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -75,6 +77,7 @@ pub struct DirectEngine {
     watch_url: String,
     direct_tx: mpsc::Sender<DirectCommand>,
     status_rx: watch::Receiver<Option<MetricsSnapshot>>,
+    signaling_connected: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -90,6 +93,8 @@ impl DirectEngine {
         let (offer_tx, offer_rx) = mpsc::channel(64);
         let (signal_tx, signal_rx) = mpsc::channel(32);
         let (status_tx, status_rx) = watch::channel(None);
+        let signaling_connected = Arc::new(AtomicBool::new(false));
+        let signal_connected_flag = Arc::clone(&signaling_connected);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let worker = std::thread::Builder::new()
@@ -112,6 +117,7 @@ impl DirectEngine {
                         config.token.clone(),
                         offer_tx,
                         signal_rx,
+                        Some(signal_connected_flag),
                     ));
 
                     relay::run_direct(
@@ -134,6 +140,7 @@ impl DirectEngine {
             watch_url,
             direct_tx,
             status_rx,
+            signaling_connected,
             shutdown_tx,
             worker: Some(worker),
         })
@@ -172,6 +179,11 @@ impl DirectEngine {
     /// Returns the most recent 1-second metrics snapshot, or `None` when idle.
     pub fn metrics(&self) -> Option<MetricsSnapshot> {
         self.status_rx.borrow().clone()
+    }
+
+    /// Returns whether the MQTT signaling broker connection is currently established.
+    pub fn signaling_connected(&self) -> bool {
+        self.signaling_connected.load(Ordering::Acquire)
     }
 
     /// Gracefully shuts down the relay, flushes `StreamStop` over MQTT, and joins the worker thread.

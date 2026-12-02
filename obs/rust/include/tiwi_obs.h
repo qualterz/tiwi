@@ -38,11 +38,13 @@ typedef struct TiwiConfig {
 
 typedef struct TiwiMetrics {
     bool live;
+    bool signaling_connected;
     bool congested;
     uint32_t viewers;
     double in_kbps;
     double out_kbps;
-    int64_t rtt_ms;   /* -1 when unavailable */
+    int64_t rtt_ms;        /* -1 when unavailable */
+    int64_t rtt_delta_ms;  /* -1 when unavailable */
     float loss_pct;
     char codec[16];
 } TiwiMetrics;

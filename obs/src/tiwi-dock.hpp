@@ -9,6 +9,7 @@
 #include <obs-frontend-api.h>
 #include "tiwi_obs.h"
 
+#include <cstdint>
 #include <string>
 
 class TiwiDock : public QWidget {
@@ -39,9 +40,12 @@ private:
     void stopStandaloneStream();
     void releaseOutput();
     void updateUiState();
+    void resetStatusBarMetrics();
     void updateStatusBarMinWidths();
     void showFirstRunDialog();
     void showError(const QString &msg);
+    void showWarning(const QString &msg);
+    void clearWarning();
     void clearError();
 
     std::string token_;
@@ -56,6 +60,10 @@ private:
     obs_encoder_t *videoEncoder_ = nullptr;
     obs_encoder_t *audioEncoder_ = nullptr;
     bool streaming_ = false;
+    bool stopping_ = false;
+    bool showingWarning_ = false;
+    uint32_t startSkippedFrames_ = 0;
+    uint32_t startTotalFrames_ = 0;
     QElapsedTimer streamTimer_;
 
     QLabel *liveIconLabel_ = nullptr;

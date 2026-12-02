@@ -1,6 +1,7 @@
 mod crypto;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, Outgoing, QoS, Transport};
@@ -93,7 +94,15 @@ pub async fn run(
     token: String,
     offer_tx: mpsc::Sender<ViewerOffer>,
     mut event_rx: mpsc::Receiver<SignalEvent>,
+    connected: Option<Arc<AtomicBool>>,
 ) {
+    let set_connected = |val: bool| {
+        if let Some(flag) = connected.as_ref() {
+            flag.store(val, Ordering::Release);
+        }
+    };
+    set_connected(false);
+
     let crypto = Arc::new(SignalCrypto::from_token(&token));
     let client_id = format!(
         "tiwi-{}",
@@ -145,6 +154,7 @@ pub async fn run(
                         }
                     }
                     None => {
+                        set_connected(false);
                         // Relay has shut down and dropped signal_tx; flush any queued StreamStop
                         // and Disconnect before exiting.
                         let _ = client.try_disconnect();
@@ -172,6 +182,7 @@ pub async fn run(
             poll = eventloop.poll() => {
                 match poll {
                     Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                        set_connected(true);
                         info!("MQTT signaling connected");
                         let sub_client = client.clone();
                         let sub_topic = offer_topic.clone();
@@ -199,6 +210,7 @@ pub async fn run(
                     }
                     Ok(_) => {}
                     Err(e) => {
+                        set_connected(false);
                         warn!(err = %e, retry_secs = 2, "MQTT signaling error");
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_secs(2)) => {}

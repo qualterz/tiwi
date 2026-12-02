@@ -44,6 +44,11 @@ QPixmap loadThemeIcon(const QString &primary, const QString &fallback, int size 
     return faded;
 }
 
+QPixmap loadStatusIcon(const QString &filename, int size = 14, qreal opacity = 1.0) {
+    const QString primary = (obs_frontend_is_theme_dark() ? "theme:Dark/" : ":/res/images/") + filename;
+    return loadThemeIcon(primary, ":/res/images/" + filename, size, opacity);
+}
+
 QString formatUptime(qint64 totalSec) {
     const qint64 h = totalSec / 3600;
     const qint64 m = (totalSec % 3600) / 60;
@@ -367,8 +372,10 @@ TiwiDock::TiwiDock(QWidget *parent) : QWidget(parent) {
     liveIconLabel_ = new QLabel(statusBar);
     liveIconLabel_->setFixedSize(14, 14);
     liveIconLabel_->setAlignment(Qt::AlignCenter);
+    liveIconLabel_->setToolTip("Stream uptime");
     uptimeLabel_ = new QLabel("00:00:00", statusBar);
     uptimeLabel_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    uptimeLabel_->setToolTip("Stream uptime");
     uptimeCell->addWidget(liveIconLabel_);
     uptimeCell->addWidget(uptimeLabel_);
 
@@ -388,6 +395,7 @@ TiwiDock::TiwiDock(QWidget *parent) : QWidget(parent) {
     auto *rttCell = makeSegment(true);
     rttLabel_ = new QLabel("RTT: --", statusBar);
     rttLabel_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    rttLabel_->setToolTip("Max viewer round-trip time");
     rttCell->addWidget(rttLabel_);
 
     root->addWidget(statusBar);
@@ -415,6 +423,12 @@ void TiwiDock::changeEvent(QEvent *event) {
     if (event->type() == QEvent::FontChange || event->type() == QEvent::StyleChange ||
         event->type() == QEvent::Polish) {
         updateStatusBarMinWidths();
+        if (event->type() == QEvent::StyleChange && liveIconLabel_) {
+            updateUiState();
+            if (streaming_) {
+                onPollMetrics();
+            }
+        }
     }
 }
 
@@ -787,25 +801,38 @@ void TiwiDock::startStandaloneStream() {
     }
 
     if (!obs_output_start(output_)) {
+        const char *lastErr = obs_output_get_last_error(output_);
+        const QString errMsg = (lastErr && *lastErr)
+            ? QString::fromUtf8(lastErr)
+            : QStringLiteral("Failed to start stream. Check OBS log for details.");
         blog(LOG_ERROR, "[tiwi] Failed to start standalone Tiwi output with '%s'", venc_id.c_str());
         releaseOutput();
         streaming_ = false;
+        stopping_ = false;
         updateUiState();
-        showError("Failed to start stream. Check OBS log for details.");
+        showError(errMsg);
         return;
     }
 
+    video_t *video = obs_get_video();
+    startSkippedFrames_ = video ? video_output_get_skipped_frames(video) : 0;
+    startTotalFrames_ = video ? video_output_get_total_frames(video) : 0;
+    stopping_ = false;
     streaming_ = true;
     streamTimer_.restart();
     updateUiState();
+    onPollMetrics();
 }
 
 void TiwiDock::stopStandaloneStream() {
     if (!output_) {
+        stopping_ = false;
         streaming_ = false;
         updateUiState();
         return;
     }
+    stopping_ = true;
+    toggleBtn_->setChecked(true);
     toggleBtn_->setText("Stopping...");
     toggleBtn_->setEnabled(false);
     obs_output_stop(output_);
@@ -813,9 +840,11 @@ void TiwiDock::stopStandaloneStream() {
 
 void TiwiDock::onOutputStopped() {
     releaseOutput();
+    stopping_ = false;
     streaming_ = false;
     streamTimer_.invalidate();
     toggleBtn_->setEnabled(true);
+    clearWarning();
     updateUiState();
 }
 
@@ -900,20 +929,56 @@ void TiwiDock::showError(const QString &msg) {
     if (!errorLabel_) {
         return;
     }
+    showingWarning_ = false;
+    errorLabel_->setStyleSheet("color: #f87171;");
     errorLabel_->setText(msg);
     errorLabel_->show();
+}
+
+void TiwiDock::showWarning(const QString &msg) {
+    if (!errorLabel_) {
+        return;
+    }
+    showingWarning_ = true;
+    errorLabel_->setStyleSheet("color: #fbbf24;");
+    errorLabel_->setText(msg);
+    errorLabel_->show();
+}
+
+void TiwiDock::clearWarning() {
+    if (!errorLabel_ || !showingWarning_) {
+        return;
+    }
+    showingWarning_ = false;
+    errorLabel_->clear();
+    errorLabel_->hide();
 }
 
 void TiwiDock::clearError() {
     if (!errorLabel_) {
         return;
     }
+    showingWarning_ = false;
     errorLabel_->clear();
     errorLabel_->hide();
 }
 
+void TiwiDock::resetStatusBarMetrics() {
+    uptimeLabel_->setText("00:00:00");
+    viewersLabel_->setText("0");
+    outLabel_->setText("0 kbps");
+    outIconLabel_->setToolTip("Total upload bitrate");
+    outLabel_->setToolTip("Total upload bitrate");
+    rttLabel_->setText("RTT: --");
+    rttLabel_->setToolTip("Max viewer round-trip time");
+}
+
 void TiwiDock::onPollMetrics() {
-    if (streaming_ && streamTimer_.isValid()) {
+    if (!streaming_) {
+        return;
+    }
+
+    if (streamTimer_.isValid()) {
         uptimeLabel_->setText(formatUptime(streamTimer_.elapsed() / 1000));
     }
 
@@ -925,16 +990,35 @@ void TiwiDock::onPollMetrics() {
         return;
     }
 
-    if (!streaming_ || !m.live) {
-        if (!streaming_) {
-            uptimeLabel_->setText("00:00:00");
-            viewersLabel_->setText("0");
-            outLabel_->setText("0 kbps");
-            outIconLabel_->setToolTip("Total upload bitrate");
-            outLabel_->setToolTip("Total upload bitrate");
-            rttLabel_->setText("RTT: --");
-            rttLabel_->setToolTip("");
+    video_t *video = obs_get_video();
+    const uint32_t skipped = video ? (video_output_get_skipped_frames(video) - startSkippedFrames_) : 0;
+    const uint32_t total = video ? (video_output_get_total_frames(video) - startTotalFrames_) : 0;
+    const int outputDropped = output_ ? obs_output_get_frames_dropped(output_) : 0;
+    const uint64_t dropped = static_cast<uint64_t>(skipped) + static_cast<uint64_t>(qMax(outputDropped, 0));
+    const double droppedPct =
+        total > 0 ? qMin(static_cast<double>(dropped) * 100.0 / static_cast<double>(total), 100.0) : 0.0;
+    const QString droppedStr = QString("Dropped: %1 (%2%)").arg(dropped).arg(droppedPct, 0, 'f', 1);
+
+    if (!m.signaling_connected) {
+        outIconLabel_->setPixmap(loadStatusIcon("network-disconnected.svg", 14));
+        showWarning("Signaling disconnected — reconnecting...");
+    } else {
+        clearWarning();
+    }
+
+    if (!m.live || m.viewers == 0) {
+        viewersLabel_->setText("0");
+        outLabel_->setText("0 kbps");
+        rttLabel_->setText("RTT: --");
+        if (m.signaling_connected) {
+            outIconLabel_->setPixmap(loadStatusIcon("network-inactive.svg", 14));
         }
+        const QString idleTip = m.signaling_connected
+            ? QString("Waiting for viewers | %1").arg(droppedStr)
+            : QString("Signaling disconnected | %1").arg(droppedStr);
+        outIconLabel_->setToolTip(idleTip);
+        outLabel_->setToolTip(idleTip);
+        rttLabel_->setToolTip(idleTip);
         return;
     }
 
@@ -944,50 +1028,56 @@ void TiwiDock::onPollMetrics() {
     } else {
         outLabel_->setText(QString("%1 kbps").arg(static_cast<int>(m.out_kbps + 0.5)));
     }
-    const char *netIcon = ":/res/images/network-excellent.svg";
-    if (m.congested || m.loss_pct >= 5.0f) {
-        netIcon = ":/res/images/network-bad.svg";
-    } else if (m.loss_pct >= 2.0f) {
-        netIcon = ":/res/images/network-mediocre.svg";
-    } else if (m.loss_pct >= 0.5f) {
-        netIcon = ":/res/images/network-good.svg";
+    if (m.signaling_connected) {
+        const char *netIcon = ":/res/images/network-excellent.svg";
+        if (m.congested || m.loss_pct >= 5.0f || m.rtt_delta_ms >= 150) {
+            netIcon = ":/res/images/network-bad.svg";
+        } else if (m.loss_pct >= 2.0f || m.rtt_delta_ms >= 80) {
+            netIcon = ":/res/images/network-mediocre.svg";
+        } else if (m.loss_pct >= 0.5f || m.rtt_delta_ms > 40) {
+            netIcon = ":/res/images/network-good.svg";
+        }
+        outIconLabel_->setPixmap(loadThemeIcon(netIcon, ":/res/images/network-inactive.svg", 14));
     }
-    outIconLabel_->setPixmap(loadThemeIcon(netIcon, "theme:Dark/network-inactive.svg", 14));
     const QString rttStr = m.rtt_ms >= 0 ? QString("%1 ms").arg(m.rtt_ms) : QString("--");
     rttLabel_->setText(QString("RTT: %1").arg(rttStr));
-    const QString statsTip = QString("Loss: %1% | Codec: %2%3")
+    const QString statsTip = QString("Loss: %1% | %2%3%4")
         .arg(m.loss_pct, 0, 'f', 1)
-        .arg(QString::fromUtf8(m.codec))
-        .arg(m.congested ? " | Congested" : "");
+        .arg(droppedStr)
+        .arg(m.congested ? " | Congested" : "")
+        .arg(!m.signaling_connected ? " | Signaling disconnected" : "");
     outIconLabel_->setToolTip(statsTip);
     outLabel_->setToolTip(statsTip);
     rttLabel_->setToolTip(statsTip);
 }
 
 void TiwiDock::updateUiState() {
-    toggleBtn_->setText(streaming_ ? "Stop Streaming" : "Start Streaming");
-    toggleBtn_->setChecked(streaming_);
+    if (stopping_) {
+        toggleBtn_->setText("Stopping...");
+        toggleBtn_->setChecked(true);
+        toggleBtn_->setEnabled(false);
+    } else {
+        toggleBtn_->setText(streaming_ ? "Stop Streaming" : "Start Streaming");
+        toggleBtn_->setChecked(streaming_);
+        toggleBtn_->setEnabled(true);
+    }
     regenBtn_->setEnabled(!streaming_);
 
-    viewersIconLabel_->setPixmap(
-        loadThemeIcon("theme:Dark/visible.svg", ":/res/images/visible.svg", 14, streaming_ ? 1.0 : 0.4)
-    );
+    viewersIconLabel_->setPixmap(loadStatusIcon("visible.svg", 14, streaming_ ? 1.0 : 0.4));
 
     if (streaming_) {
         if (!streamTimer_.isValid()) {
             streamTimer_.start();
         }
         liveIconLabel_->setPixmap(
-            loadThemeIcon(":/res/images/streaming-active.svg", "theme:Dark/streaming-inactive.svg", 14)
+            loadThemeIcon(":/res/images/streaming-active.svg", ":/res/images/streaming-inactive.svg", 14)
         );
-        outIconLabel_->setPixmap(
-            loadThemeIcon(":/res/images/network-excellent.svg", "theme:Dark/network-inactive.svg", 14)
-        );
+        outIconLabel_->setPixmap(loadStatusIcon("network-inactive.svg", 14));
     } else {
         streamTimer_.invalidate();
-        uptimeLabel_->setText("00:00:00");
-        liveIconLabel_->setPixmap(loadThemeIcon("theme:Dark/streaming-inactive.svg", "", 14));
-        outIconLabel_->setPixmap(loadThemeIcon("theme:Dark/network-inactive.svg", "", 14));
+        resetStatusBarMetrics();
+        liveIconLabel_->setPixmap(loadStatusIcon("streaming-inactive.svg", 14));
+        outIconLabel_->setPixmap(loadStatusIcon("network-inactive.svg", 14));
     }
 
     for (QLabel *lbl : {uptimeLabel_, viewersLabel_, outLabel_, rttLabel_}) {

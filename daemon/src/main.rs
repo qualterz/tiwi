@@ -205,6 +205,7 @@ async fn main() {
         cfg.token.clone(),
         offer_tx,
         signal_rx,
+        None,
     ));
 
     // Control-plane WHIP HTTP server.
