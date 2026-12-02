@@ -1,3 +1,11 @@
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  touch-action: manipulation;
+}
+
 @keyframes status-glint {
   0% {
     transform: translateX(-100%);
@@ -100,6 +108,9 @@ dialog.chat-auth-dialog::backdrop {
 .chat-scroll {
   scrollbar-width: thin;
   scrollbar-color: var(--control-muted) transparent;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
 }
 
 .ambient-glow {
@@ -114,6 +125,35 @@ dialog.chat-auth-dialog::backdrop {
 
 .player-stage {
   aspect-ratio: var(--video-ar, 1.777778);
+}
+
+@media (max-width: 1023px) {
+  .viewer-shell {
+    position: fixed;
+    top: var(--vv-offset-top, 0px);
+    right: 0;
+    left: 0;
+    height: var(--vv-height, 100dvh);
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+
+  .player-stage {
+    max-height: clamp(
+      72px,
+      calc(var(--vv-height, 100dvh) - env(safe-area-inset-top, 0px) - 170px),
+      55dvh
+    );
+  }
+
+  .chat-composer {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .viewer-shell[data-keyboard-open] .chat-composer {
+    padding-bottom: 0;
+  }
 }
 
 @media (min-width: 1024px) {

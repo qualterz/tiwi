@@ -214,6 +214,7 @@ export default function App() {
   const [ambientActive, setAmbientActive] = createSignal(false);
   const [idle, setIdle] = createSignal(false);
   const [touchControls, setTouchControls] = createSignal(false);
+  const [keyboardOpen, setKeyboardOpen] = createSignal(false);
   let containerRef!: HTMLDivElement;
   let videoRef!: HTMLVideoElement;
   let ambientRef!: HTMLCanvasElement;
@@ -433,6 +434,28 @@ export default function App() {
         resetIdleTimer();
       }
     };
+    const vv = window.visualViewport;
+    const rootStyle = document.documentElement.style;
+    const syncViewport = () => {
+      if (!vv || vv.scale > 1.01) {
+        rootStyle.removeProperty("--vv-height");
+        rootStyle.removeProperty("--vv-offset-top");
+        setKeyboardOpen(false);
+        return;
+      }
+      const heightDelta = window.innerHeight - vv.height;
+      if (heightDelta > 1 || vv.offsetTop > 0) {
+        rootStyle.setProperty("--vv-height", `${vv.height}px`);
+        rootStyle.setProperty("--vv-offset-top", `${vv.offsetTop}px`);
+      } else {
+        rootStyle.removeProperty("--vv-height");
+        rootStyle.removeProperty("--vv-offset-top");
+      }
+      setKeyboardOpen(heightDelta > 120);
+    };
+    syncViewport();
+    vv?.addEventListener("resize", syncViewport);
+    vv?.addEventListener("scroll", syncViewport);
     document.addEventListener("fullscreenchange", onFullscreenChange);
     document.addEventListener("keydown", onKeyDown);
     onCleanup(() => {
@@ -441,6 +464,10 @@ export default function App() {
       clearTimeout(touchTimer);
       clearTimeout(clickTimer);
       clearTimeout(liveTimer);
+      vv?.removeEventListener("resize", syncViewport);
+      vv?.removeEventListener("scroll", syncViewport);
+      rootStyle.removeProperty("--vv-height");
+      rootStyle.removeProperty("--vv-offset-top");
       document.removeEventListener("fullscreenchange", onFullscreenChange);
       document.removeEventListener("keydown", onKeyDown);
     });
@@ -511,8 +538,11 @@ export default function App() {
   };
 
   return (
-    <main class="relative flex h-dvh w-full flex-col overflow-hidden bg-black lg:flex-row lg:items-center lg:justify-center lg:p-4">
-      <div class="relative z-10 flex h-dvh w-full flex-col lg:h-auto lg:w-auto lg:flex-row lg:items-stretch lg:border lg:border-white/15">
+    <main
+      data-keyboard-open={keyboardOpen() ? "" : undefined}
+      class="viewer-shell relative flex h-dvh w-full flex-col overflow-hidden bg-black lg:flex-row lg:items-center lg:justify-center lg:p-4"
+    >
+      <div class="relative z-10 flex h-full w-full flex-col lg:h-auto lg:w-auto lg:flex-row lg:items-stretch lg:border lg:border-white/15">
         <div class="relative w-full shrink-0 lg:w-auto">
           <canvas
             ref={ambientRef}
@@ -530,7 +560,7 @@ export default function App() {
             onMouseMove={resetIdleTimer}
             onMouseLeave={onContainerMouseLeave}
             onTouchStart={onContainerTouchStart}
-            class={`player-stage group relative max-h-[55dvh] w-full shrink-0 select-none overflow-hidden bg-black lg:max-h-none ${
+            class={`player-stage group relative w-full shrink-0 select-none overflow-hidden bg-black ${
               controlsHidden() ? "cursor-none" : ""
             }`}
           >

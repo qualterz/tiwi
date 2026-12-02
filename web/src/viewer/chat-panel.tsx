@@ -27,6 +27,9 @@ const MAX_GUEST_NAME_LEN = 15;
 const COOLDOWN_MS = 2000;
 const GUEST_NAME_RE = new RegExp(`^[a-zA-Z0-9]{1,${MAX_GUEST_NAME_LEN}}$`);
 const TEXT_ENCODER = new TextEncoder();
+const HAS_FINE_POINTER = window.matchMedia(
+  "(hover: hover) and (pointer: fine)",
+).matches;
 
 // Mirrors daemon/src/chat.rs::sanitize_message_text (Twitch-style formatting + multiline).
 const DISALLOWED_INVISIBLE_RE =
@@ -693,10 +696,18 @@ export function ChatPanel(props: ChatPanelProps) {
       };
     }
 
+    const ro = new ResizeObserver(() => {
+      if (stickToBottom && listRef) {
+        listRef.scrollTop = listRef.scrollHeight;
+      }
+    });
+    ro.observe(listRef);
+
     onCleanup(() => {
       clearInterval(cooldownTimer);
       clearTimeout(errorTimer);
       cancelDiscordAuth?.();
+      ro.disconnect();
       dialogRef.removeEventListener("close", onClose);
       cleanupOutside?.();
     });
@@ -725,7 +736,7 @@ export function ChatPanel(props: ChatPanelProps) {
                   type="button"
                   onClick={openAuthDialog}
                   title="Change identity"
-                  class="-mr-2 inline-flex h-7 max-w-[180px] cursor-pointer items-center gap-1.5 px-2 text-xs transition-colors hover:bg-[var(--control-muted)]"
+                  class="-mr-2 inline-flex h-10 max-w-[180px] cursor-pointer items-center gap-1.5 px-2 text-xs transition-colors hover:bg-[var(--control-muted)] [@media(hover:hover)_and_(pointer:fine)]:h-7"
                 >
                   <Show when={id().kind === "discord"}>
                     <DiscordGlyph class="h-3.5 w-3.5 shrink-0 translate-y-px text-white" />
@@ -813,7 +824,7 @@ export function ChatPanel(props: ChatPanelProps) {
           </Show>
         </div>
 
-        <div class="relative shrink-0 border-t border-white/15">
+        <div class="chat-composer relative shrink-0 border-t border-white/15">
           <Show when={errorText()}>
             {(err) => (
               <p
@@ -844,7 +855,7 @@ export function ChatPanel(props: ChatPanelProps) {
                     <div
                       ref={mirrorRef}
                       aria-hidden="true"
-                      class="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words [overflow-wrap:anywhere] px-3.5 py-4 text-[13px] leading-[20px]"
+                      class="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words [overflow-wrap:anywhere] px-3.5 py-[15px] text-base leading-[22px] [@media(hover:hover)_and_(pointer:fine)]:py-4 [@media(hover:hover)_and_(pointer:fine)]:text-[13px] [@media(hover:hover)_and_(pointer:fine)]:leading-[20px]"
                     >
                       <span class="invisible">{draft()}</span>
                       <span class="text-white/55">{m().suffix}</span>
@@ -854,6 +865,7 @@ export function ChatPanel(props: ChatPanelProps) {
                 <textarea
                   ref={inputRef}
                   rows={1}
+                  enterkeyhint={HAS_FINE_POINTER ? "send" : "enter"}
                   value={draft()}
                   onInput={(e) => {
                     const el = e.currentTarget;
@@ -907,8 +919,9 @@ export function ChatPanel(props: ChatPanelProps) {
                         return;
                       }
                     }
-                    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+                    if (HAS_FINE_POINTER && e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
+                      if (e.isComposing || e.keyCode === 229) return;
                       setMentionQuery(null);
                       submitMessage();
                     }
@@ -919,7 +932,7 @@ export function ChatPanel(props: ChatPanelProps) {
                     props.connected ? "Send a message" : "Waiting for stream…"
                   }
                   aria-label="Chat message"
-                  class="chat-scroll block max-h-[132px] w-full resize-none overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] bg-transparent px-3.5 py-4 text-[13px] leading-[20px] text-white placeholder:text-white/45 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                  class="chat-scroll block max-h-[96px] w-full resize-none overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] bg-transparent px-3.5 py-[15px] text-base leading-[22px] text-white placeholder:text-white/45 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 lg:max-h-[132px] [@media(hover:hover)_and_(pointer:fine)]:py-4 [@media(hover:hover)_and_(pointer:fine)]:text-[13px] [@media(hover:hover)_and_(pointer:fine)]:leading-[20px]"
                 />
               </div>
               <Show when={draft().length >= 400}>
@@ -933,14 +946,15 @@ export function ChatPanel(props: ChatPanelProps) {
                   {MAX_MESSAGE_CHARS - draft().length}
                 </span>
               </Show>
-              <div class="flex h-[52px] shrink-0 items-center pr-2.5">
+              <div class="flex h-[52px] shrink-0 items-center pr-1.5 [@media(hover:hover)_and_(pointer:fine)]:pr-2.5">
                 <button
                   type="submit"
                   aria-label="Send message"
+                  onMouseDown={(e) => e.preventDefault()}
                   disabled={
                     !props.connected || !draft().trim() || cooldownLeft() > 0
                   }
-                  class="group/btn relative flex h-8 w-8 cursor-pointer items-center justify-center overflow-hidden rounded-full text-white disabled:cursor-not-allowed disabled:text-white/30"
+                  class="group/btn relative flex h-11 w-11 cursor-pointer items-center justify-center overflow-hidden rounded-full text-white disabled:cursor-not-allowed disabled:text-white/30 [@media(hover:hover)_and_(pointer:fine)]:h-8 [@media(hover:hover)_and_(pointer:fine)]:w-8"
                 >
                   <span
                     aria-hidden="true"
@@ -979,7 +993,7 @@ export function ChatPanel(props: ChatPanelProps) {
               type="button"
               onClick={closeAuthDialog}
               aria-label="Close dialog"
-              class="-mr-1.5 flex h-7 w-7 cursor-pointer items-center justify-center text-white/60 transition-colors hover:bg-[var(--control-muted)] hover:text-white"
+              class="-mr-2.5 flex h-10 w-10 cursor-pointer items-center justify-center text-white/60 transition-colors hover:bg-[var(--control-muted)] hover:text-white [@media(hover:hover)_and_(pointer:fine)]:-mr-1.5 [@media(hover:hover)_and_(pointer:fine)]:h-7 [@media(hover:hover)_and_(pointer:fine)]:w-7"
             >
               <svg
                 width="14"
@@ -1000,7 +1014,7 @@ export function ChatPanel(props: ChatPanelProps) {
               type="button"
               disabled={discordBusy()}
               onClick={startDiscordLogin}
-              class="flex h-9 w-full cursor-pointer items-center justify-center gap-2 border border-white/20 bg-transparent px-3 text-xs font-medium text-white transition-colors hover:border-white/40 hover:bg-[var(--control-muted)] disabled:cursor-not-allowed disabled:opacity-50"
+              class="flex h-11 w-full cursor-pointer items-center justify-center gap-2 border border-white/20 bg-transparent px-3 text-xs font-medium text-white transition-colors hover:border-white/40 hover:bg-[var(--control-muted)] disabled:cursor-not-allowed disabled:opacity-50 [@media(hover:hover)_and_(pointer:fine)]:h-9"
             >
               <DiscordGlyph class="h-4 w-4" />
               <span>
@@ -1029,7 +1043,7 @@ export function ChatPanel(props: ChatPanelProps) {
                 placeholder="Guest username"
                 aria-label="Guest username"
                 autocomplete="off"
-                class="h-9 w-full border-b border-white/20 bg-transparent px-0 text-[13px] text-white placeholder:text-white/45 transition-colors focus:border-white focus:outline-none"
+                class="h-11 w-full border-b border-white/20 bg-transparent px-0 text-base text-white placeholder:text-white/45 transition-colors focus:border-white focus:outline-none [@media(hover:hover)_and_(pointer:fine)]:h-9 [@media(hover:hover)_and_(pointer:fine)]:text-[13px]"
               />
               <Show when={dialogError()}>
                 {(err) => (
@@ -1043,14 +1057,14 @@ export function ChatPanel(props: ChatPanelProps) {
                   <button
                     type="button"
                     onClick={signOut}
-                    class="flex h-9 cursor-pointer items-center px-1 text-xs text-white/60 transition-colors hover:text-white"
+                    class="flex h-11 cursor-pointer items-center px-1 text-xs text-white/60 transition-colors hover:text-white [@media(hover:hover)_and_(pointer:fine)]:h-9"
                   >
                     Sign out
                   </button>
                 </Show>
                 <button
                   type="submit"
-                  class="flex h-9 cursor-pointer items-center justify-center bg-white px-4 text-xs font-medium text-zinc-950 transition-colors hover:bg-white/90"
+                  class="flex h-11 cursor-pointer items-center justify-center bg-white px-4 text-xs font-medium text-zinc-950 transition-colors hover:bg-white/90 [@media(hover:hover)_and_(pointer:fine)]:h-9"
                 >
                   Continue
                 </button>
