@@ -835,6 +835,10 @@ void TiwiDock::startStandaloneStream() {
     video_t *video = obs_get_video();
     startSkippedFrames_ = video ? video_output_get_skipped_frames(video) : 0;
     startTotalFrames_ = video ? video_output_get_total_frames(video) : 0;
+    recentLossCount_ = 0;
+    recentLossIdx_ = 0;
+    sessionLossSum_ = 0.0;
+    sessionLossSamples_ = 0;
     stopping_ = false;
     streaming_ = true;
     streamTimer_.restart();
@@ -860,6 +864,10 @@ void TiwiDock::onOutputStopped() {
     releaseOutput();
     stopping_ = false;
     streaming_ = false;
+    recentLossCount_ = 0;
+    recentLossIdx_ = 0;
+    sessionLossSum_ = 0.0;
+    sessionLossSamples_ = 0;
     streamTimer_.invalidate();
     toggleBtn_->setEnabled(true);
     clearWarning();
@@ -1058,6 +1066,8 @@ void TiwiDock::onPollMetrics() {
     }
 
     if (!m.live || m.viewers == 0) {
+        recentLossCount_ = 0;
+        recentLossIdx_ = 0;
         viewersLabel_->setText("0");
         outLabel_->setText("0 kbps");
         rttLabel_->setText("RTT: --");
@@ -1079,21 +1089,41 @@ void TiwiDock::onPollMetrics() {
     } else {
         outLabel_->setText(QString("%1 kbps").arg(static_cast<int>(m.out_kbps + 0.5)));
     }
+    const double sampleLoss = static_cast<double>(m.loss_pct);
+    if (sender() == pollTimer_ || recentLossCount_ == 0) {
+        recentLoss_[recentLossIdx_] = sampleLoss;
+        recentLossIdx_ = (recentLossIdx_ + 1) % recentLoss_.size();
+        if (recentLossCount_ < recentLoss_.size()) {
+            ++recentLossCount_;
+        }
+        sessionLossSum_ += sampleLoss;
+        ++sessionLossSamples_;
+    }
+    double recentLossSum = 0.0;
+    for (size_t i = 0; i < recentLossCount_; ++i) {
+        recentLossSum += recentLoss_[i];
+    }
+    const double recentLossPct =
+        recentLossCount_ > 0 ? recentLossSum / static_cast<double>(recentLossCount_) : sampleLoss;
+    const double sessionLossPct =
+        sessionLossSamples_ > 0 ? sessionLossSum_ / static_cast<double>(sessionLossSamples_) : sampleLoss;
+
     if (m.signaling_connected) {
         const char *netIcon = ":/res/images/network-excellent.svg";
-        if (m.congested || m.loss_pct >= 5.0f || m.rtt_delta_ms >= 150) {
+        if (m.congested || recentLossPct >= 5.0 || m.rtt_delta_ms >= 150) {
             netIcon = ":/res/images/network-bad.svg";
-        } else if (m.loss_pct >= 2.0f || m.rtt_delta_ms >= 80) {
+        } else if (recentLossPct >= 2.0 || m.rtt_delta_ms >= 80) {
             netIcon = ":/res/images/network-mediocre.svg";
-        } else if (m.loss_pct >= 0.5f || m.rtt_delta_ms > 40) {
+        } else if (recentLossPct >= 0.5 || m.rtt_delta_ms > 40) {
             netIcon = ":/res/images/network-good.svg";
         }
         outIconLabel_->setPixmap(loadThemeIcon(netIcon, ":/res/images/network-inactive.svg", 14));
     }
     const QString rttStr = m.rtt_ms >= 0 ? QString("%1 ms").arg(m.rtt_ms) : QString("--");
     rttLabel_->setText(QString("RTT: %1").arg(rttStr));
-    const QString statsTip = QString("Loss: %1% | %2%3%4")
-        .arg(m.loss_pct, 0, 'f', 1)
+    const QString statsTip = QString("Loss: %1% (%2%) | %3%4%5")
+        .arg(recentLossPct, 0, 'f', 1)
+        .arg(sessionLossPct, 0, 'f', 1)
         .arg(droppedStr)
         .arg(m.congested ? " | Slow upload" : "")
         .arg(!m.signaling_connected ? " | Connection lost" : "");

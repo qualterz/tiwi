@@ -10,6 +10,7 @@
 #include <obs-frontend-api.h>
 #include "tiwi_obs.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -69,6 +70,11 @@ private:
     bool showingWarning_ = false;
     uint32_t startSkippedFrames_ = 0;
     uint32_t startTotalFrames_ = 0;
+    std::array<double, 5> recentLoss_ = {};
+    size_t recentLossCount_ = 0;
+    size_t recentLossIdx_ = 0;
+    double sessionLossSum_ = 0.0;
+    uint64_t sessionLossSamples_ = 0;
     QElapsedTimer streamTimer_;
 
     QLabel *liveIconLabel_ = nullptr;
