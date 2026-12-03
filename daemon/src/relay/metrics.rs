@@ -306,9 +306,14 @@ pub struct ShardCounters {
     pub congested_viewers: AtomicUsize,
     /// Set when a viewer connects; consumed by the relay to send an unthrottled PLI.
     pub force_pli: std::sync::atomic::AtomicBool,
+    /// Latest relay ingest byte rate (bytes/sec) used to seed ShardPacer on cold start.
+    pub ingest_bps: AtomicU64,
     out_bytes: AtomicU64,
     out_pkts: AtomicU64,
     udp_drops: AtomicU64,
+    pacer_drops: AtomicU64,
+    send_errors: AtomicU64,
+    chan_drops: AtomicU64,
     /// Max viewer RTT in microseconds (0 = none reported yet).
     max_rtt_us: AtomicU64,
     /// Max per-viewer RTT inflation above its own baseline in microseconds.
@@ -324,9 +329,13 @@ impl ShardCounters {
             connected_viewers: AtomicUsize::new(0),
             congested_viewers: AtomicUsize::new(0),
             force_pli: std::sync::atomic::AtomicBool::new(false),
+            ingest_bps: AtomicU64::new(0),
             out_bytes: AtomicU64::new(0),
             out_pkts: AtomicU64::new(0),
             udp_drops: AtomicU64::new(0),
+            pacer_drops: AtomicU64::new(0),
+            send_errors: AtomicU64::new(0),
+            chan_drops: AtomicU64::new(0),
             max_rtt_us: AtomicU64::new(0),
             max_rtt_delta_us: AtomicU64::new(0),
             max_loss_bps: AtomicU32::new(0),
@@ -342,6 +351,32 @@ impl ShardCounters {
     #[inline]
     pub fn record_udp_drop(&self) {
         self.udp_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_pacer_drop(&self) {
+        self.udp_drops.fetch_add(1, Ordering::Relaxed);
+        self.pacer_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_send_error(&self) {
+        self.udp_drops.fetch_add(1, Ordering::Relaxed);
+        self.send_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_chan_drop(&self) {
+        self.udp_drops.fetch_add(1, Ordering::Relaxed);
+        self.chan_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn take_drop_breakdown(&self) -> (u64, u64, u64) {
+        (
+            self.pacer_drops.swap(0, Ordering::Relaxed),
+            self.send_errors.swap(0, Ordering::Relaxed),
+            self.chan_drops.swap(0, Ordering::Relaxed),
+        )
     }
 
     pub fn set_peer_stats(
@@ -399,9 +434,13 @@ impl ShardCounters {
         self.viewers.store(0, Ordering::Relaxed);
         self.connected_viewers.store(0, Ordering::Relaxed);
         self.congested_viewers.store(0, Ordering::Relaxed);
+        self.ingest_bps.store(0, Ordering::Relaxed);
         self.out_bytes.store(0, Ordering::Relaxed);
         self.out_pkts.store(0, Ordering::Relaxed);
         self.udp_drops.store(0, Ordering::Relaxed);
+        self.pacer_drops.store(0, Ordering::Relaxed);
+        self.send_errors.store(0, Ordering::Relaxed);
+        self.chan_drops.store(0, Ordering::Relaxed);
         self.max_rtt_us.store(0, Ordering::Relaxed);
         self.max_rtt_delta_us.store(0, Ordering::Relaxed);
         self.max_loss_bps.store(0, Ordering::Relaxed);
