@@ -1,13 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="99.2 100 312 312" fill="none">
   <style>
     .t { fill: #ffffff; }
     @media (prefers-color-scheme: light) {
       .t { fill: #09090b; }
     }
   </style>
-  <g class="t">
-    <rect x="2" y="3" width="9" height="2" />
-    <rect x="5" y="5" width="3" height="8" />
-  </g>
-  <rect x="11" y="10" width="3" height="3" fill="#fb2c36" />
+  <path
+    class="t"
+    d="M122.29 135.94Q123 132 127 132H281Q285 132 284.29 135.94L241.07 376.06Q240.36 380 236.36 380H176.36Q172.36 380 173.07 376.06L205.48 196H115.48Q111.48 196 112.19 192.06L122.29 135.94Z"
+  />
+  <path
+    d="M300.37 136.92Q301.26 132 305.14 135.16L396.63 209.70Q400.51 212.86 395.78 214.47L284.02 252.43Q279.29 254.04 280.18 249.12L300.37 136.92Z"
+    fill="#FF0000"
+  />
 </svg>

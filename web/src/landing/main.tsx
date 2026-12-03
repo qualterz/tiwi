@@ -209,9 +209,23 @@ export default function Landing() {
       <main class="mx-auto w-full max-w-2xl space-y-12">
         <header class="@container space-y-4">
           <div class="flex items-center justify-between gap-4">
-            <div class="inline-flex flex-col items-start gap-[3px] font-sans text-[11px] font-medium uppercase tracking-[0.08em] text-white">
-              <span class="status-label leading-none">Tiwi</span>
-              <span aria-hidden="true" class="h-[2px] w-full bg-red-500" />
+            <div class="inline-flex items-center gap-2 font-sans text-xs font-semibold uppercase tracking-[0.08em] text-white">
+              <svg
+                viewBox="99.2 100 312 312"
+                fill="none"
+                aria-hidden="true"
+                class="h-4.5 w-4.5 shrink-0"
+              >
+                <path
+                  d="M122.29 135.94Q123 132 127 132H281Q285 132 284.29 135.94L241.07 376.06Q240.36 380 236.36 380H176.36Q172.36 380 173.07 376.06L205.48 196H115.48Q111.48 196 112.19 192.06L122.29 135.94Z"
+                  fill="currentColor"
+                />
+                <path
+                  d="M300.37 136.92Q301.26 132 305.14 135.16L396.63 209.70Q400.51 212.86 395.78 214.47L284.02 252.43Q279.29 254.04 280.18 249.12L300.37 136.92Z"
+                  fill="#FF0000"
+                />
+              </svg>
+              <span class="leading-none">Tiwi</span>
             </div>
             <a
               href={REPO_URL}
