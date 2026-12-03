@@ -1079,7 +1079,6 @@ void TiwiDock::onPollMetrics() {
             : QString("Connection lost | %1").arg(droppedStr);
         outIconLabel_->setToolTip(idleTip);
         outLabel_->setToolTip(idleTip);
-        rttLabel_->setToolTip(idleTip);
         return;
     }
 
@@ -1129,7 +1128,6 @@ void TiwiDock::onPollMetrics() {
         .arg(!m.signaling_connected ? " | Connection lost" : "");
     outIconLabel_->setToolTip(statsTip);
     outLabel_->setToolTip(statsTip);
-    rttLabel_->setToolTip(statsTip);
 }
 
 void TiwiDock::updateUiState() {
