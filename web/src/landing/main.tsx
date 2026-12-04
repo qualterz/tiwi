@@ -211,19 +211,38 @@ export default function Landing() {
           <div class="flex items-center justify-between gap-4">
             <div class="inline-flex items-center gap-2 font-sans text-xs font-semibold uppercase tracking-[0.08em] text-white">
               <svg
-                viewBox="99.2 100 312 312"
+                viewBox="24 37 464 438"
                 fill="none"
                 aria-hidden="true"
-                class="h-4.5 w-4.5 shrink-0"
+                class="h-5 w-auto shrink-0"
               >
-                <path
-                  d="M122.29 135.94Q123 132 127 132H281Q285 132 284.29 135.94L241.07 376.06Q240.36 380 236.36 380H176.36Q172.36 380 173.07 376.06L205.48 196H115.48Q111.48 196 112.19 192.06L122.29 135.94Z"
+                <polygon
+                  points="134,37 178,37 256,115 212,115"
                   fill="currentColor"
                 />
-                <path
-                  d="M300.37 136.92Q301.26 132 305.14 135.16L396.63 209.70Q400.51 212.86 395.78 214.47L284.02 252.43Q279.29 254.04 280.18 249.12L300.37 136.92Z"
-                  fill="#FF0000"
+                <polygon
+                  points="290,37 334,37 256,115 212,115"
+                  fill="currentColor"
                 />
+                <polygon
+                  points="444,115 488,159 488,475 444,431"
+                  fill="#F01E16"
+                />
+                <polygon
+                  points="24,431 444,431 488,475 68,475"
+                  fill="#AD120C"
+                />
+                <rect x="62" y="153" width="344" height="240" fill="#0A0A0A" />
+                <path
+                  d="M 24 115 H 444 V 431 H 24 Z M 62 153 V 393 H 406 V 153 Z"
+                  fill="currentColor"
+                  fill-rule="evenodd"
+                />
+                <polygon
+                  points="118,185 270,185 270,231 218,231 218,361 170,361 170,231 118,231"
+                  fill="currentColor"
+                />
+                <polygon points="250,253 352,307 250,361" fill="#FF2419" />
               </svg>
               <span class="leading-none">Tiwi</span>
             </div>
