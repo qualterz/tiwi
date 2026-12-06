@@ -79,9 +79,11 @@ const PACER_MIN_RATE_BPS: f64 = 2_500_000.0 / 8.0;
 const PACER_MAX_RATE_BPS: f64 = 1_200_000_000.0 / 8.0;
 const PACER_RATE_MULTIPLIER: f64 = 1.15;
 const PACER_RATE_WINDOW_SECS: f64 = 0.25;
+const PACER_DRAIN_BOOST_DELAY_SECS: f64 = 0.12;
+const PACER_CONGESTED_TIGHTEN_MAX_DELAY_SECS: f64 = 0.06;
 const PACER_MIN_QUEUE: usize = 1024;
-const PACER_MAX_QUEUE: usize = 16384;
-const PACER_QUEUE_PER_VIEWER: usize = 512;
+const PACER_MAX_QUEUE: usize = 32768;
+const PACER_QUEUE_PER_VIEWER: usize = 1024;
 const SHARD_CHANNEL_CAP: usize = 2048;
 const MAX_UDP_BATCH: usize = 64;
 const MAX_SHARD_BATCH: usize = 64;
@@ -170,11 +172,14 @@ fn is_control_packet(payload: &[u8]) -> bool {
 /// packet, a single shard queue naturally interleaves viewers and bounds the aggregate burst
 /// (preventing lockstep overflows of ISP token-bucket policers).
 pub(crate) struct ShardPacer {
+    priority_queue: VecDeque<(SocketAddr, Vec<u8>)>,
     queue: VecDeque<(SocketAddr, Vec<u8>)>,
+    queued_bytes: usize,
     tokens: f64,
     last_refill: Instant,
     rate_bps: f64,
     rate_initialized: bool,
+    high_rate_streak: u8,
     window_start: Instant,
     window_bytes: usize,
     viewer_count: usize,
@@ -185,11 +190,14 @@ pub(crate) struct ShardPacer {
 impl ShardPacer {
     pub(crate) fn new(now: Instant) -> Self {
         Self {
+            priority_queue: VecDeque::new(),
             queue: VecDeque::new(),
+            queued_bytes: 0,
             tokens: PACER_MIN_BURST_BYTES,
             last_refill: now,
             rate_bps: PACER_MIN_RATE_BPS,
             rate_initialized: false,
+            high_rate_streak: 0,
             window_start: now,
             window_bytes: 0,
             viewer_count: 0,
@@ -198,14 +206,21 @@ impl ShardPacer {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.priority_queue.is_empty() && self.queue.is_empty()
+    }
+
     pub(crate) fn set_viewer_count(&mut self, viewers: usize) {
         self.max_queue = viewers
             .saturating_mul(PACER_QUEUE_PER_VIEWER)
             .clamp(PACER_MIN_QUEUE, PACER_MAX_QUEUE);
         if viewers == 0 {
+            self.priority_queue.clear();
             self.queue.clear();
+            self.queued_bytes = 0;
             self.tokens = PACER_MIN_BURST_BYTES;
             self.rate_initialized = false;
+            self.high_rate_streak = 0;
             self.rate_bps = PACER_MIN_RATE_BPS;
             self.window_bytes = 0;
             self.congested = false;
@@ -232,19 +247,45 @@ impl ShardPacer {
     }
 
     pub(crate) fn drop_dest(&mut self, dest: SocketAddr) {
-        self.queue.retain(|(d, _)| *d != dest);
+        let mut removed = 0usize;
+        self.priority_queue.retain(|(d, data)| {
+            if *d == dest {
+                removed += data.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.queue.retain(|(d, data)| {
+            if *d == dest {
+                removed += data.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.queued_bytes = self.queued_bytes.saturating_sub(removed);
     }
 
     pub(crate) fn set_congested(&mut self, congested: bool) {
         self.congested = congested;
     }
 
+    fn queue_delay_secs(&self) -> f64 {
+        self.queued_bytes as f64 / self.rate_bps.max(PACER_MIN_RATE_BPS)
+    }
+
     fn effective_rate_bps(&self) -> f64 {
-        if self.congested {
-            (self.rate_bps / PACER_RATE_MULTIPLIER * 1.03)
-                .clamp(PACER_MIN_RATE_BPS, PACER_MAX_RATE_BPS)
-        } else if self.queue.len() >= (self.max_queue * 3) / 4 {
+        let queued = self.queue.len() + self.priority_queue.len();
+        let delay = self.queue_delay_secs();
+        if delay >= PACER_DRAIN_BOOST_DELAY_SECS || queued >= (self.max_queue * 3) / 4 {
             (self.rate_bps * 1.25).min(PACER_MAX_RATE_BPS)
+        } else if self.congested
+            && delay < PACER_CONGESTED_TIGHTEN_MAX_DELAY_SECS
+            && queued < self.max_queue / 2
+        {
+            (self.rate_bps / PACER_RATE_MULTIPLIER * 1.08)
+                .clamp(PACER_MIN_RATE_BPS, PACER_MAX_RATE_BPS)
         } else {
             self.rate_bps
         }
@@ -256,7 +297,7 @@ impl ShardPacer {
     /// tokens so Windows `recv_timeout` timer jitter never discards pacing credit and starves
     /// high-bitrate streams.
     fn burst_bytes(&self) -> f64 {
-        let window = if self.queue.is_empty() {
+        let window = if self.is_empty() {
             PACER_BURST_WINDOW_SECS
         } else {
             PACER_DRAIN_BURST_WINDOW_SECS
@@ -295,36 +336,49 @@ impl ShardPacer {
                 self.rate_bps = lift;
             }
         }
-        // Smooth 250ms EMA so single 6x keyframes are averaged across ~15 frames instead of
+        // Smooth 250ms EMA so single large keyframes (even 10-12x) are averaged instead of
         // spiking egress rate above ISP FIFO / token-bucket policer ceilings, while genuine
-        // cold starts or large bitrate step-ups (>1.5x) jump immediately to avoid queue buildup.
+        // cold starts or sustained bitrate step-ups (>1.5x for 2 consecutive windows) jump
+        // immediately to avoid queue buildup.
         if elapsed >= PACER_RATE_WINDOW_SECS {
             if self.window_bytes >= 8_192 {
                 let observed_bps = self.window_bytes as f64 / elapsed;
                 let target = (observed_bps * PACER_RATE_MULTIPLIER)
                     .clamp(PACER_MIN_RATE_BPS, PACER_MAX_RATE_BPS);
+                if target > self.rate_bps * 1.5 {
+                    self.high_rate_streak = self.high_rate_streak.saturating_add(1);
+                } else {
+                    self.high_rate_streak = 0;
+                }
                 if !self.rate_initialized
-                    || target > self.rate_bps * 1.5
-                    || (target > self.rate_bps && self.queue.len() >= self.max_queue / 2)
+                    || self.high_rate_streak >= 2
+                    || (target > self.rate_bps
+                        && (self.queue.len() >= self.max_queue / 2
+                            || self.queue_delay_secs() >= PACER_DRAIN_BOOST_DELAY_SECS))
                 {
                     self.rate_bps = target;
                     self.rate_initialized = true;
+                    self.high_rate_streak = 0;
                 } else if target > self.rate_bps {
                     self.rate_bps = 0.35 * target + 0.65 * self.rate_bps;
                 } else {
                     self.rate_bps = 0.25 * target + 0.75 * self.rate_bps;
                 }
+            } else {
+                self.high_rate_streak = 0;
             }
             self.window_start = now;
             self.window_bytes = 0;
         }
     }
 
-    fn send_or_enqueue<S: UdpTransport>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_or_enqueue<S: UdpTransport>(
         &mut self,
         now: Instant,
         dest: SocketAddr,
         payload: &[u8],
+        priority: bool,
         socket: &S,
         is_dual_stack: bool,
         counters: &ShardCounters,
@@ -341,7 +395,12 @@ impl ShardPacer {
         self.refill(now);
 
         let cost = payload.len() as f64;
-        if self.queue.is_empty() && self.tokens >= cost {
+        let can_send_now = if priority {
+            self.priority_queue.is_empty()
+        } else {
+            self.is_empty()
+        };
+        if can_send_now && self.tokens >= cost {
             match socket.send_to(payload, to_socket_addr(dest, is_dual_stack)) {
                 Ok(_) => {
                     self.tokens -= cost;
@@ -360,10 +419,16 @@ impl ShardPacer {
             }
         }
 
-        if self.queue.len() >= self.max_queue {
+        let target_queue = if priority {
+            &mut self.priority_queue
+        } else {
+            &mut self.queue
+        };
+        if target_queue.len() >= self.max_queue {
             counters.record_pacer_drop();
         } else {
-            self.queue.push_back((dest, payload.to_vec()));
+            target_queue.push_back((dest, payload.to_vec()));
+            self.queued_bytes += payload.len();
         }
         self.flush(now, socket, is_dual_stack, counters);
     }
@@ -375,36 +440,42 @@ impl ShardPacer {
         is_dual_stack: bool,
         counters: &ShardCounters,
     ) {
-        if self.queue.is_empty() {
+        if self.is_empty() {
             return;
         }
         self.refill(now);
-        while let Some((dest, data)) = self.queue.front() {
-            let cost = data.len() as f64;
-            if self.tokens < cost {
-                break;
-            }
-            match socket.send_to(data, to_socket_addr(*dest, is_dual_stack)) {
-                Ok(_) => {
-                    self.tokens -= cost;
-                    counters.record_out(data.len());
-                    self.queue.pop_front();
+        for q in [&mut self.priority_queue, &mut self.queue] {
+            while let Some((dest, data)) = q.front() {
+                let cost = data.len() as f64;
+                if self.tokens < cost {
+                    return;
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    break;
-                }
-                Err(e) => {
-                    self.tokens -= cost;
-                    self.queue.pop_front();
-                    counters.record_send_error();
-                    trace!(err = %e, "Viewer UDP send_to error");
+                match socket.send_to(data, to_socket_addr(*dest, is_dual_stack)) {
+                    Ok(_) => {
+                        let len = data.len();
+                        self.tokens -= cost;
+                        counters.record_out(len);
+                        q.pop_front();
+                        self.queued_bytes = self.queued_bytes.saturating_sub(len);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        return;
+                    }
+                    Err(e) => {
+                        let len = data.len();
+                        self.tokens -= cost;
+                        q.pop_front();
+                        self.queued_bytes = self.queued_bytes.saturating_sub(len);
+                        counters.record_send_error();
+                        trace!(err = %e, "Viewer UDP send_to error");
+                    }
                 }
             }
         }
     }
 
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        let (_, data) = self.queue.front()?;
+        let (_, data) = self.priority_queue.front().or_else(|| self.queue.front())?;
         let deficit = (data.len() as f64 - self.tokens).max(0.0);
         Some(now + Duration::from_secs_f64(deficit / self.effective_rate_bps()))
     }
@@ -2068,7 +2139,7 @@ pub(crate) fn tick_and_reap_viewers<S: UdpTransport>(
             if let Err(e) = v.rtc.handle_input(Input::Timeout(now)) {
                 debug!(viewer = %id, err = %e, "Viewer timeout error");
             }
-            let (pli, dirty) = drain_viewer(now, v, pacer, socket, is_dual_stack, counters);
+            let (pli, dirty) = drain_viewer(now, v, pacer, true, socket, is_dual_stack, counters);
             want_pli |= pli;
             stats_dirty |= dirty;
         }
@@ -2174,7 +2245,7 @@ pub(crate) fn drain_shard_udp<S: UdpTransport>(
                     debug!(viewer = %vid, err = %e, "Viewer handle_input error");
                 }
                 let (pli, dirty) =
-                    drain_viewer(now, v, pacer, socket, bound.is_dual_stack, counters);
+                    drain_viewer(now, v, pacer, true, socket, bound.is_dual_stack, counters);
                 want_pli |= pli;
                 stats_dirty |= dirty;
                 continue;
@@ -2189,7 +2260,7 @@ pub(crate) fn drain_shard_udp<S: UdpTransport>(
                         debug!(viewer = %vid, err = %e, "Viewer handle_input error");
                     }
                     let (pli, dirty) =
-                        drain_viewer(now, v, pacer, socket, bound.is_dual_stack, counters);
+                        drain_viewer(now, v, pacer, true, socket, bound.is_dual_stack, counters);
                     want_pli |= pli;
                     stats_dirty |= dirty;
                     continue;
@@ -2219,7 +2290,8 @@ pub(crate) fn drain_shard_udp<S: UdpTransport>(
             if let Err(e) = v.rtc.handle_input(input) {
                 debug!(viewer = %vid, err = %e, "Viewer handle_input error");
             }
-            let (pli, dirty) = drain_viewer(now, v, pacer, socket, bound.is_dual_stack, counters);
+            let (pli, dirty) =
+                drain_viewer(now, v, pacer, true, socket, bound.is_dual_stack, counters);
             want_pli |= pli;
             stats_dirty |= dirty;
         }
@@ -2350,6 +2422,7 @@ pub(crate) fn build_viewer_session<S: UdpTransport>(
         now,
         &mut viewer,
         pacer,
+        true,
         socket,
         bound.is_dual_stack,
         counters,
@@ -2426,7 +2499,7 @@ pub(crate) fn fanout_rtp_shard<S: UdpTransport>(
         }
 
         // Single-mutation invariant: drain immediately after write_rtp.
-        let (pli, dirty) = drain_viewer(now, v, pacer, socket, is_dual_stack, counters);
+        let (pli, dirty) = drain_viewer(now, v, pacer, false, socket, is_dual_stack, counters);
         want_pli |= pli;
         stats_dirty |= dirty;
     }
@@ -2441,10 +2514,12 @@ pub(crate) fn fanout_rtp_shard<S: UdpTransport>(
 
 /// Drains a viewer's `Rtc` output queue.
 /// Returns `(want_pli, stats_or_conn_changed)`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn drain_viewer<S: UdpTransport>(
     now: Instant,
     v: &mut ViewerSession,
     pacer: &mut ShardPacer,
+    priority: bool,
     socket: &S,
     is_dual_stack: bool,
     counters: &ShardCounters,
@@ -2459,11 +2534,18 @@ pub(crate) fn drain_viewer<S: UdpTransport>(
                 break;
             }
             Ok(Output::Transmit(t)) => {
-                let dest = match v.latched_addr {
-                    Some((orig, new_addr)) if t.destination == orig => new_addr,
-                    _ => t.destination,
-                };
-                pacer.send_or_enqueue(now, dest, &t.contents, socket, is_dual_stack, counters);
+                let dest = v
+                    .latched_addr
+                    .map_or(t.destination, |(_, new_addr)| new_addr);
+                pacer.send_or_enqueue(
+                    now,
+                    dest,
+                    &t.contents,
+                    priority,
+                    socket,
+                    is_dual_stack,
+                    counters,
+                );
             }
             Ok(Output::Event(ev)) => match ev {
                 Event::Connected => {
@@ -2608,7 +2690,7 @@ fn send_viewer_channel<S: UdpTransport>(
         let _ = ch.write(false, payload.as_bytes());
     }
     let _ = v.rtc.handle_input(Input::Timeout(now));
-    let _ = drain_viewer(now, v, pacer, socket, is_dual_stack, counters);
+    let _ = drain_viewer(now, v, pacer, true, socket, is_dual_stack, counters);
 }
 
 pub(crate) fn close_viewer<S: UdpTransport>(
@@ -3573,8 +3655,8 @@ mod tests {
         pacer.set_viewer_count(2);
         // Drain initial burst tokens then enqueue packets for both destinations.
         for _ in 0..500 {
-            pacer.send_or_enqueue(t0, a1, &media, &Sink, false, &counters);
-            pacer.send_or_enqueue(t0, a2, &media, &Sink, false, &counters);
+            pacer.send_or_enqueue(t0, a1, &media, false, &Sink, false, &counters);
+            pacer.send_or_enqueue(t0, a2, &media, false, &Sink, false, &counters);
         }
         assert!(!pacer.queue.is_empty());
 
@@ -3620,7 +3702,7 @@ mod tests {
             // 2-second keyframe = 200 packets (~240 KB); P-frame = 48 packets (~57.6 KB).
             let count = if frame % 60 == 0 { 200 } else { 48 };
             for _ in 0..count {
-                pacer.send_or_enqueue(now, dest, &pkt, &Sink, false, &counters);
+                pacer.send_or_enqueue(now, dest, &pkt, false, &Sink, false, &counters);
                 sent_frames_pkts += 1;
             }
             // Advance 33ms in 5ms coarse timer steps.
@@ -3677,7 +3759,7 @@ mod tests {
 
         pacer.set_viewer_count(1);
         for _ in 0..5 {
-            pacer.send_or_enqueue(t0, dest, &pkt, &sink, false, &counters);
+            pacer.send_or_enqueue(t0, dest, &pkt, false, &sink, false, &counters);
         }
         assert_eq!(pacer.queue.len(), 5);
         let (_, out_pkts, udp_drops, ..) = counters.take_interval();
@@ -3692,6 +3774,59 @@ mod tests {
         let (_, out_pkts, udp_drops, ..) = counters.take_interval();
         assert_eq!(out_pkts, 5);
         assert_eq!(udp_drops, 0);
+    }
+
+    #[test]
+    fn pacer_drains_high_backlog_even_when_congested() {
+        let t0 = Instant::now();
+        let mut pacer = ShardPacer::new(t0);
+        pacer.set_viewer_count(1);
+        pacer.seed_ingest_bps(1_500_000); // 12 Mbps
+        pacer.set_congested(true);
+
+        let dest: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let base_rate = pacer.rate_bps;
+
+        // Low queue under congestion tightens pacing slightly below base rate.
+        assert!(pacer.effective_rate_bps() < base_rate);
+
+        // At 50% queue depth, congestion throttle relaxes back to base rate.
+        let half = pacer.max_queue / 2;
+        for _ in 0..half {
+            pacer.queue.push_back((dest, vec![0x80u8; 1200]));
+        }
+        assert!((pacer.effective_rate_bps() - base_rate).abs() < 1.0);
+
+        // At 75% queue depth, pacer boosts above base rate even while congested to avoid drops.
+        while pacer.queue.len() < (pacer.max_queue * 3) / 4 {
+            pacer.queue.push_back((dest, vec![0x80u8; 1200]));
+        }
+        assert!(pacer.effective_rate_bps() > base_rate);
+    }
+
+    #[test]
+    fn pacer_boosts_on_queue_delay_for_low_bitrate_streams() {
+        let t0 = Instant::now();
+        let mut pacer = ShardPacer::new(t0);
+        pacer.set_viewer_count(4);
+        pacer.seed_ingest_bps(500_000); // 4 Mbps * 4 viewers = 16 Mbps (~2.3 MB/s paced)
+        pacer.set_congested(true);
+
+        let dest: SocketAddr = "127.0.0.1:41003".parse().unwrap();
+        let base_rate = pacer.rate_bps;
+
+        // 250 packets (~300 KB) is < 10% of max_queue (4096) but > 120ms of backlog at 16 Mbps.
+        for _ in 0..250 {
+            pacer.queue.push_back((dest, vec![0x80u8; 1200]));
+            pacer.queued_bytes += 1200;
+        }
+        assert!(pacer.queue.len() < pacer.max_queue / 4);
+        assert!(pacer.effective_rate_bps() > base_rate);
+
+        // Removing the destination drops its queued bytes and restores low-queue behavior.
+        pacer.drop_dest(dest);
+        assert_eq!(pacer.queued_bytes, 0);
+        assert!(pacer.effective_rate_bps() < base_rate);
     }
 
     #[test]
