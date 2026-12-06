@@ -12,9 +12,9 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [[bin]]
-name = "tiwi-sim"
-path = "src/bin/sim.rs"
-required-features = ["sim"]
+name = "dst"
+path = "src/dst/main.rs"
+required-features = ["dst"]
 
 [features]
 default = ["cli", "whip"]
@@ -27,7 +27,7 @@ cli = [
     "whip",
 ]
 whip = ["dep:axum"]
-sim = ["dep:clap"]
+dst = []
 
 [dependencies]
 aes-gcm = "0.10"
@@ -62,3 +62,11 @@ str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 strip = true
 lto = "fat"
 codegen-units = 1
+
+[profile.dst]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = false
+debug-assertions = true
