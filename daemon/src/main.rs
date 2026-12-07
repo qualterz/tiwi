@@ -195,7 +195,7 @@ async fn main() {
                 .enable_all()
                 .build()
                 .expect("failed to build media runtime");
-            rt.block_on(relay::run(
+            rt.block_on(whip::run(
                 media_cfg,
                 metrics_writer,
                 status_tx,

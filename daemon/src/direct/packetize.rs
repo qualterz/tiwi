@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use str0m::format::{Codec, FormatParams};
 
-use super::SharedRtp;
+use crate::relay::SharedRtp;
 
 /// Safe RTP payload cap well below 1500-byte Ethernet MTU (leaving room for IP/UDP/SRTP/RTP headers).
 const MAX_RTP_PAYLOAD: usize = 1200;
