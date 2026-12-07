@@ -23,6 +23,33 @@ impl Environment {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    Abort,
+    Fail,
+    Panic,
+}
+
+impl FailureKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Abort => "abort",
+            Self::Fail => "fail",
+            Self::Panic => "panic",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SeedFailure {
+    pub seed: u64,
+    pub kind: FailureKind,
+    pub elapsed_ms: Option<u64>,
+    pub duration_secs: u64,
+    pub reason: String,
+    pub summary: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct RunConfig {
     pub trace: Option<Arc<TraceWriter>>,
@@ -994,7 +1021,7 @@ pub fn run_seed(
     duration: Duration,
     sim_secs_done: &std::sync::atomic::AtomicU64,
     cfg: &RunConfig,
-) -> Result<(), String> {
+) -> Result<(), SeedFailure> {
     let Scenario {
         world,
         duration,
@@ -1004,33 +1031,33 @@ pub fn run_seed(
         expect_pli,
     } = build_scenario(duration, seed, cfg);
 
-    let replay_cmd = format!(
-        "cargo dst --seed {seed} --seeds 1 --duration {}",
-        duration.as_secs()
-    );
+    let duration_secs = duration.as_secs();
+
+    let record_end = |elapsed_ms: u64, target: &str, detail: &str| {
+        if let Some(trace) = &cfg.trace {
+            let _ = trace.write_event(seed, elapsed_ms, "run_end", Some(target), detail);
+        }
+    };
 
     let report = match world.run_checked(|live| {
         sim_secs_done.fetch_add(1, AtomicOrdering::Relaxed);
         if !live.cleanup_ok {
-            return Err(format!(
-                "t={}s: cleanup_ok=false (viewer/counter/addr leak)",
-                live.t_secs
-            ));
+            return Err("cleanup_ok=false (viewer/counter/addr leak)".to_string());
         }
         if live.unreaped_dead_handshakes != 0 {
             return Err(format!(
-                "t={}s: unreaped_dead_handshakes={}",
-                live.t_secs, live.unreaped_dead_handshakes
+                "unreaped_dead_handshakes={}",
+                live.unreaped_dead_handshakes
             ));
         }
         if live.mtu_drops != 0 {
-            return Err(format!("t={}s: mtu_drops={}", live.t_secs, live.mtu_drops));
+            return Err(format!("mtu_drops={}", live.mtu_drops));
         }
         if healthy_stays && live.t_secs >= 3 && !live.viewer_alive("healthy") {
-            return Err(format!("t={}s: healthy viewer dropped", live.t_secs));
+            return Err("healthy viewer dropped".to_string());
         }
         if live.t_secs >= faults_end_secs + 3 && !live.viewer_alive("recovery") {
-            return Err(format!("t={}s: recovery viewer dropped", live.t_secs));
+            return Err("recovery viewer dropped".to_string());
         }
         if let Some(end_secs) = clean_window_end_secs
             && live.t_secs == end_secs
@@ -1038,14 +1065,14 @@ pub fn run_seed(
         {
             if window.decodable_frame_pct < 95.0 {
                 return Err(format!(
-                    "t={}s: healthy baseline window (3..{end_secs}s) decodable={:.1}% < 95.0%",
-                    live.t_secs, window.decodable_frame_pct
+                    "healthy baseline window (3..{end_secs}s) decodable={:.1}% < 95.0%",
+                    window.decodable_frame_pct
                 ));
             }
             if !window.e2e_p95_ms.is_some_and(|ms| ms < 450) {
                 return Err(format!(
-                    "t={}s: healthy baseline window (3..{end_secs}s) e2e_p95={:?}ms >= 450ms",
-                    live.t_secs, window.e2e_p95_ms
+                    "healthy baseline window (3..{end_secs}s) e2e_p95={:?}ms >= 450ms",
+                    window.e2e_p95_ms
                 ));
             }
         }
@@ -1053,14 +1080,21 @@ pub fn run_seed(
     }) {
         Ok(report) => report,
         Err(boxed) => {
-            let (err, report) = *boxed;
-            return Err(format!(
-                "seed={seed} failed [{err}]\nReplay: {replay_cmd}\n{}",
-                report.summary()
-            ));
+            let (reason, report) = *boxed;
+            let elapsed_ms = report.duration.as_millis() as u64;
+            record_end(elapsed_ms, FailureKind::Abort.as_str(), &reason);
+            return Err(SeedFailure {
+                seed,
+                kind: FailureKind::Abort,
+                elapsed_ms: Some(elapsed_ms),
+                duration_secs,
+                reason,
+                summary: Some(report.summary()),
+            });
         }
     };
 
+    let elapsed_ms = report.duration.as_millis() as u64;
     let recovery = report.viewer("recovery");
     let recovery_check_start = Duration::from_secs(faults_end_secs + 5);
 
@@ -1094,12 +1128,18 @@ pub fn run_seed(
         errs.push("expected relay_plis > 0 after blackout with PLI enabled".to_string());
     }
     if errs.is_empty() {
+        record_end(elapsed_ms, "ok", "");
         Ok(())
     } else {
-        Err(format!(
-            "seed={seed} failed [{}]\nReplay: {replay_cmd}\n{}",
-            errs.join("; "),
-            report.summary()
-        ))
+        let reason = errs.join("; ");
+        record_end(elapsed_ms, FailureKind::Fail.as_str(), &reason);
+        Err(SeedFailure {
+            seed,
+            kind: FailureKind::Fail,
+            elapsed_ms: Some(elapsed_ms),
+            duration_secs,
+            reason,
+            summary: Some(report.summary()),
+        })
     }
 }

@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 arrow-array = { version = "55", default-features = false }
 arrow-schema = { version = "55", default-features = false }
+ctrlc = "3"
 parquet = { version = "55", default-features = false, features = ["arrow", "zstd"] }
 rand = "0.8"
 str0m = { version = "0.26", default-features = false }

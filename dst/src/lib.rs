@@ -1,8 +1,8 @@
 mod suite;
 mod trace;
 
-pub use suite::{RunConfig, run_seed};
-pub use trace::{TraceSummary, TraceWriter};
+pub use suite::{FailureKind, RunConfig, SeedFailure, run_seed};
+pub use trace::{TraceSummary, TraceWriter, generate_run_id};
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -2584,16 +2584,8 @@ impl World {
             };
         }
 
-        // Flush Parquet trace buffer before finalizing report
+        // Flush Parquet trace buffer before finalizing report (run_end is written by run_seed)
         if let Some(mut tb) = trace_buf {
-            let detail = if abort_err.is_some() { "aborted" } else { "ok" };
-            let _ = tb.push_event(&EventRow {
-                seed,
-                elapsed_ms: elapsed_ms(now),
-                kind: "run_end",
-                target: None,
-                detail,
-            });
             let _ = tb.flush();
         }
 
@@ -2845,15 +2837,24 @@ fn build_sample_row(
         pacer_queued_bytes: ps.queued_bytes as u64,
         pacer_queue_len: ps.queue_len as u32,
         pacer_priority_len: ps.priority_len as u32,
-        pacer_rate_bps: ps.rate_bps,
+        pacer_rate_bps: ps.rate_bps.round().max(0.0) as u64,
         pacer_max_queue: ps.max_queue as u32,
         pacer_congested: ps.congested,
-        host_uplink_cap_bps: net.host_uplink.cfg.rate.cap_bps(),
-        host_uplink_queue_ms: net.host_uplink.queue_delay_ms(now),
+        host_uplink_cap_bps: net
+            .host_uplink
+            .cfg
+            .rate
+            .cap_bps()
+            .map(|bps| bps.round().max(0.0) as u64),
+        host_uplink_queue_us: (net.host_uplink.queue_delay_ms(now) * 1_000.0)
+            .round()
+            .clamp(0.0, u32::MAX as f64) as u32,
         host_uplink_drops_total: net.host_uplink.drops.total(),
         host_uplink_mtu_drops_total: net.host_uplink.drops.mtu,
         host_blackout: net.host_uplink.cfg.blackout,
-        host_wouldblock_prob: net.host_would_block_prob,
+        host_wouldblock_bps: (net.host_would_block_prob * 10_000.0)
+            .round()
+            .clamp(0.0, 10_000.0) as u32,
         viewers_total: relay_sessions.len() as u32,
         viewers_connected,
         viewers_congested,
