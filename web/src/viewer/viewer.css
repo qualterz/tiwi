@@ -120,7 +120,7 @@ dialog.chat-auth-dialog::backdrop {
 }
 
 :root {
-  --chat-width: 21rem;
+  --chat-width: 22.5rem;
 }
 
 .player-stage {
@@ -148,11 +148,11 @@ dialog.chat-auth-dialog::backdrop {
   }
 
   .chat-composer {
-    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-bottom: calc(0.5rem + env(safe-area-inset-bottom, 0px));
   }
 
   .viewer-shell[data-keyboard-open] .chat-composer {
-    padding-bottom: 0;
+    padding-bottom: 0.5rem;
   }
 }
 

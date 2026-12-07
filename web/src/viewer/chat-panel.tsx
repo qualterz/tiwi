@@ -1,5 +1,3 @@
-// @ts-expect-error @carbon/icons ships untyped ESM files
-import sendFilledIcon from "@carbon/icons/es/send--filled/16.js";
 import {
   createEffect,
   createMemo,
@@ -9,7 +7,7 @@ import {
   onMount,
   Show,
 } from "solid-js";
-import { CarbonIcon } from "../carbon-icon.tsx";
+import { TiwiLogo } from "../tiwi-logo.tsx";
 import type { ChatErrorCode, ChatMessage } from "./viewer.ts";
 
 /**
@@ -29,6 +27,8 @@ const TEXT_ENCODER = new TextEncoder();
 const HAS_FINE_POINTER = window.matchMedia(
   "(hover: hover) and (pointer: fine)",
 ).matches;
+const COMPOSER_TEXT_CLASS =
+  "whitespace-pre-wrap break-words [overflow-wrap:anywhere] px-[7px] py-[7px] text-base leading-6 fine:py-[9px] fine:text-sm fine:leading-5";
 
 // Mirrors daemon/src/chat.rs::sanitize_message_text (Twitch-style single-line formatting).
 const DISALLOWED_INVISIBLE_RE =
@@ -56,16 +56,16 @@ function sanitizeMessageText(raw: string): string {
   return collapsed;
 }
 
-// High-visibility toxic neon nickname palette for bg-zinc-950 (#09090b).
+// Balanced high-contrast nickname palette for bg-black (#000000).
 const NAME_PALETTE = [
-  "#a3ff00", // Acid Lime
-  "#00f0ff", // Electric Cyan
-  "#ff00a8", // Hot Magenta
-  "#ffee00", // Volt Yellow
-  "#b74dff", // Hyper Violet
-  "#00ff88", // Toxic Mint
-  "#ff6b00", // Laser Orange
-  "#4da6ff", // Neon Sky
+  "#6ee7b7", // Emerald
+  "#7dd3fc", // Sky
+  "#c4b5fd", // Violet
+  "#fda4af", // Rose
+  "#fcd34d", // Amber
+  "#fdba74", // Orange
+  "#5eead4", // Teal
+  "#f9a8d4", // Pink
 ] as const;
 
 function usernameColor(name: string): string {
@@ -179,7 +179,9 @@ function loadIdentity(): ChatIdentity | null {
         expiresAt: parsed.expiresAt,
       };
     }
-  } catch {}
+  } catch {
+    return null;
+  }
   return null;
 }
 
@@ -190,7 +192,9 @@ function saveIdentity(identity: ChatIdentity | null) {
     } else {
       localStorage.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(identity));
     }
-  } catch {}
+  } catch (err) {
+    console.warn("Could not persist chat identity:", err);
+  }
 }
 
 function DiscordGlyph(props: { class?: string }) {
@@ -364,9 +368,10 @@ export function ChatPanel(props: ChatPanelProps) {
   });
 
   createEffect(() => {
-    // Track message list length to auto-scroll when pinned to bottom.
-    props.messages.length;
-    if (stickToBottom && listRef) {
+    // Reading length subscribes this effect to new messages, so it
+    // auto-scrolls back down whenever a message arrives while pinned.
+    const hasMessages = props.messages.length > 0;
+    if (hasMessages && stickToBottom && listRef) {
       queueMicrotask(() => {
         if (listRef) listRef.scrollTop = listRef.scrollHeight;
       });
@@ -620,6 +625,7 @@ export function ChatPanel(props: ChatPanelProps) {
     );
     if (ok) {
       setDraft("");
+      setMentionQuery(null);
       if (inputRef) inputRef.style.height = "";
       setErrorText(null);
       startCooldown(COOLDOWN_MS);
@@ -636,7 +642,6 @@ export function ChatPanel(props: ChatPanelProps) {
     dialogRef.addEventListener("close", onClose);
 
     // Fallback for browsers without native <dialog closedby="any"> light dismiss (e.g. Safari).
-
     let cleanupOutside: (() => void) | undefined;
     if (!("closedBy" in HTMLDialogElement.prototype)) {
       const outside = (e: PointerEvent) => {
@@ -681,148 +686,150 @@ export function ChatPanel(props: ChatPanelProps) {
   });
 
   return (
-    <div class="relative flex min-h-0 w-full flex-1 border-t border-white/15 bg-zinc-950 lg:w-[var(--chat-width)] lg:flex-none lg:border-t-0 lg:border-l">
+    <div class="relative flex min-h-0 w-full flex-1 border-t border-white/15 bg-black lg:w-[var(--chat-width)] lg:flex-none lg:border-t-0 lg:border-l">
       <aside
         aria-label="Stream chat"
         class="flex h-full w-full flex-col font-sans text-white lg:absolute lg:inset-0"
       >
-        <div class="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-white/15 px-3.5">
-          <span class="inline-flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.08em] text-white/80">
-            <span
-              aria-hidden="true"
-              class={`h-1.5 w-1.5 shrink-0 ${
-                props.connected ? "bg-[#fb2c36]" : "bg-[var(--control-muted)]"
-              }`}
-            />
+        <div class="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-white/10 px-4">
+          <span class="inline-flex select-none items-center gap-2.5 text-xs font-medium uppercase tracking-[0.08em] text-white/75">
+            <TiwiLogo class="h-5 w-auto shrink-0 -translate-y-px text-white" />
             <span class="status-label leading-none">Chat</span>
           </span>
-          <div class="flex min-w-0 items-center">
-            <Show when={identity()}>
-              {(id) => (
-                <button
-                  type="button"
-                  onClick={openAuthDialog}
-                  title="Change identity"
-                  class="-mr-2 inline-flex h-10 max-w-[180px] cursor-pointer items-center gap-1.5 px-2 text-xs transition-colors hover:bg-[var(--control-muted)] [@media(hover:hover)_and_(pointer:fine)]:h-7"
-                >
-                  <Show when={id().kind === "discord"}>
-                    <DiscordGlyph class="h-3.5 w-3.5 shrink-0 translate-y-px text-white" />
-                  </Show>
-                  <span
-                    class="truncate font-medium"
-                    style={{ color: usernameColor(id().name) }}
-                  >
-                    {id().name}
-                  </span>
-                </button>
-              )}
-            </Show>
-          </div>
+          <Show when={!identity()}>
+            <button
+              type="button"
+              onClick={openAuthDialog}
+              title="Sign in to chat"
+              class="-mr-2 inline-flex h-10 min-w-0 max-w-[180px] cursor-pointer items-center gap-1.5 px-2 text-[13px] font-medium text-white/75 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white fine:h-7"
+            >
+              <span class="truncate font-medium">Sign in</span>
+            </button>
+          </Show>
+          <Show when={identity()}>
+            {(id) => (
+              <button
+                type="button"
+                onClick={openAuthDialog}
+                title="Change identity"
+                class="-mr-2 inline-flex h-10 min-w-0 max-w-[180px] cursor-pointer items-center gap-1.5 px-2 text-[13px] text-white/75 hover:text-white fine:h-7"
+              >
+                <Show when={id().kind === "discord"}>
+                  <DiscordGlyph class="h-3.5 w-3.5 shrink-0 translate-y-px text-white" />
+                </Show>
+                <span class="truncate font-medium">{id().name}</span>
+              </button>
+            )}
+          </Show>
         </div>
 
         <div
           ref={listRef}
           onScroll={onListScroll}
-          class="chat-scroll min-h-0 flex-1 overflow-y-auto text-[13px] leading-[1.45]"
+          class="chat-scroll min-h-0 flex-1 overflow-y-auto text-sm leading-5 [mask-image:linear-gradient(to_bottom,transparent,black_12px)]"
         >
           <Show
             when={props.messages.length > 0}
             fallback={
-              <div class="flex h-full items-center justify-center px-4 text-center text-xs text-white/45">
+              <div class="flex h-full items-center justify-center px-4 text-center text-xs text-white/60 select-none">
                 {props.connected ? "No messages yet." : "Waiting for stream…"}
               </div>
             }
           >
-            <div class="py-2">
+            <div class="flex min-h-full flex-col justify-end gap-2 py-3">
               <For each={props.messages}>
-                {(msg) => (
-                  <div class="break-words px-3.5 py-1">
-                    <span class="inline-flex items-baseline gap-1 align-baseline">
-                      <Show when={msg.discordId}>
-                        {(discordId) => (
-                          <a
-                            href={`https://discord.com/users/${discordId()}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title={`Open ${msg.name} on Discord`}
-                            aria-label={`Open ${msg.name} on Discord`}
-                            class="inline-flex self-center items-center text-white transition-opacity hover:opacity-75"
-                          >
-                            <DiscordGlyph class="h-3.5 w-3.5" />
-                          </a>
-                        )}
-                      </Show>
-                      <button
-                        type="button"
-                        onClick={() => mentionAuthor(msg.name)}
-                        title={identity() ? `Mention @${msg.name}` : msg.name}
-                        class="cursor-pointer font-semibold hover:underline"
-                        style={{ color: usernameColor(msg.name) }}
-                      >
-                        {msg.name}
-                      </button>
-                    </span>
-                    <span class="text-white/45">: </span>
-                    <span class="break-words [overflow-wrap:anywhere] text-white/95">
-                      <For
-                        each={parseMessageSegments(msg.text, selfNameLower())}
-                      >
-                        {(seg) =>
-                          seg.mention ? (
-                            <span
-                              class={
-                                seg.self
-                                  ? "bg-white px-1 py-px font-semibold text-black"
-                                  : "font-semibold text-white"
-                              }
+                {(msg) => {
+                  const segments = createMemo(() =>
+                    parseMessageSegments(msg.text, selfNameLower()),
+                  );
+                  const isSelfMention = createMemo(() =>
+                    segments().some((seg) => seg.self),
+                  );
+                  return (
+                    <div
+                      class={`[overflow-wrap:anywhere] ${
+                        isSelfMention()
+                          ? "-my-1 border-l-[3px] border-white bg-white/[0.05] py-1 pr-4 pl-[13px]"
+                          : "px-4"
+                      }`}
+                    >
+                      <span class="whitespace-nowrap">
+                        <Show when={msg.discordId}>
+                          {(discordId) => (
+                            <a
+                              href={`https://discord.com/users/${discordId()}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={`Open ${msg.name} on Discord`}
+                              aria-label={`Open ${msg.name} on Discord`}
+                              class="mr-1.5 inline-flex items-center align-[-3px] text-white hover:opacity-75"
                             >
-                              {seg.text}
-                            </span>
-                          ) : (
-                            seg.text
-                          )
-                        }
-                      </For>
-                    </span>
-                  </div>
-                )}
+                              <DiscordGlyph class="h-3.5 w-3.5" />
+                            </a>
+                          )}
+                        </Show>
+                        <button
+                          type="button"
+                          onClick={() => mentionAuthor(msg.name)}
+                          title={identity() ? `Mention @${msg.name}` : msg.name}
+                          class="inline cursor-pointer font-semibold hover:underline"
+                          style={{ color: usernameColor(msg.name) }}
+                        >
+                          {msg.name}
+                        </button>
+                        <span class="text-white/60">{":\u00A0"}</span>
+                      </span>
+                      <span class="text-white/95">
+                        <For each={segments()}>
+                          {(seg) =>
+                            seg.mention ? (
+                              <span
+                                class={
+                                  seg.self
+                                    ? "inline-block align-baseline bg-black px-[3px] pt-px pb-[4px] font-semibold leading-none text-white ring-1 ring-inset ring-white/40"
+                                    : "font-semibold text-white"
+                                }
+                              >
+                                {seg.text}
+                              </span>
+                            ) : (
+                              seg.text
+                            )
+                          }
+                        </For>
+                      </span>
+                    </div>
+                  );
+                }}
               </For>
             </div>
           </Show>
         </div>
 
-        <div class="chat-composer relative shrink-0 border-t border-white/15">
+        <div class="chat-composer relative shrink-0 bg-black p-2">
           <Show when={errorText()}>
             {(err) => (
               <p
                 role="alert"
-                class="px-3.5 pt-2.5 text-[11px] leading-snug text-[#fb2c36]"
+                class="px-2 pb-2 text-[11px] leading-snug text-[#fb2c36] select-none"
               >
                 {err()}
               </p>
             )}
           </Show>
 
-          <Show
-            when={identity()}
-            fallback={
-              <button
-                type="button"
-                onClick={openAuthDialog}
-                class="flex h-[52px] w-full cursor-pointer items-center justify-center px-3.5 text-[11px] font-medium uppercase tracking-[0.08em] text-white transition-colors hover:bg-[var(--control-muted)]"
-              >
-                Sign in
-              </button>
-            }
-          >
-            <form onSubmit={submitMessage} class="flex items-end">
+          <Show when={identity()}>
+            <form
+              onSubmit={submitMessage}
+              class="flex items-end border border-white/15 bg-black focus-within:border-white"
+            >
               <div class="relative min-w-0 flex-1">
                 <Show when={activeMention()}>
                   {(m) => (
                     <div
                       ref={mirrorRef}
                       aria-hidden="true"
-                      class="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words [overflow-wrap:anywhere] px-3.5 py-[15px] text-base leading-[22px] [@media(hover:hover)_and_(pointer:fine)]:py-4 [@media(hover:hover)_and_(pointer:fine)]:text-[13px] [@media(hover:hover)_and_(pointer:fine)]:leading-[20px]"
+                      class={`pointer-events-none absolute inset-0 overflow-hidden ${COMPOSER_TEXT_CLASS}`}
                     >
                       <span class="invisible">{draft()}</span>
                       <span class="text-white/55">{m().suffix}</span>
@@ -889,7 +896,6 @@ export function ChatPanel(props: ChatPanelProps) {
                     if (HAS_FINE_POINTER && e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
                       if (e.isComposing || e.keyCode === 229) return;
-                      setMentionQuery(null);
                       submitMessage();
                     }
                   }}
@@ -899,12 +905,12 @@ export function ChatPanel(props: ChatPanelProps) {
                     props.connected ? "Send a message" : "Waiting for stream…"
                   }
                   aria-label="Chat message"
-                  class="chat-scroll block max-h-[96px] w-full resize-none overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] bg-transparent px-3.5 py-[15px] text-base leading-[22px] text-white placeholder:text-white/45 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 lg:max-h-[132px] [@media(hover:hover)_and_(pointer:fine)]:py-4 [@media(hover:hover)_and_(pointer:fine)]:text-[13px] [@media(hover:hover)_and_(pointer:fine)]:leading-[20px]"
+                  class={`chat-scroll block max-h-[96px] w-full resize-none overflow-y-auto bg-transparent text-white placeholder:text-white/60 focus:outline-none disabled:cursor-default disabled:text-white/50 lg:max-h-[132px] ${COMPOSER_TEXT_CLASS}`}
                 />
               </div>
               <Show when={draft().length >= 400}>
                 <span
-                  class={`flex h-[52px] shrink-0 items-center pr-1.5 font-mono text-[10px] ${
+                  class={`flex h-[38px] shrink-0 select-none items-center pr-1.5 font-mono text-[10px] ${
                     draft().length >= MAX_MESSAGE_CHARS
                       ? "text-[#fb2c36]"
                       : "text-white/50"
@@ -913,7 +919,7 @@ export function ChatPanel(props: ChatPanelProps) {
                   {MAX_MESSAGE_CHARS - draft().length}
                 </span>
               </Show>
-              <div class="flex h-[52px] shrink-0 items-center pr-1.5 [@media(hover:hover)_and_(pointer:fine)]:pr-2.5">
+              <div class="flex h-[38px] shrink-0 items-center pr-1.5">
                 <button
                   type="submit"
                   aria-label="Send message"
@@ -921,21 +927,28 @@ export function ChatPanel(props: ChatPanelProps) {
                   disabled={
                     !props.connected || !draft().trim() || cooldownLeft() > 0
                   }
-                  class="group/btn relative flex h-11 w-11 cursor-pointer items-center justify-center overflow-hidden rounded-full text-white disabled:cursor-not-allowed disabled:text-white/30 [@media(hover:hover)_and_(pointer:fine)]:h-8 [@media(hover:hover)_and_(pointer:fine)]:w-8"
+                  class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-white text-zinc-950 hover:bg-white/90 disabled:cursor-default disabled:bg-white/[0.08] disabled:text-white/25 fine:h-[26px] fine:w-[26px]"
                 >
-                  <span
-                    aria-hidden="true"
-                    class="pointer-events-none absolute inset-0 scale-75 rounded-full bg-[var(--control-muted)] opacity-0 transition duration-75 ease-out group-hover/btn:scale-100 group-hover/btn:opacity-100 group-disabled/btn:opacity-0"
-                  />
                   <Show
                     when={cooldownLeft() === 0}
                     fallback={
-                      <span class="font-mono text-[11px] tabular-nums">
+                      <span class="font-mono text-[10px] leading-none tabular-nums">
                         {cooldownLeft()}s
                       </span>
                     }
                   >
-                    <CarbonIcon icon={sendFilledIcon} class="h-4 w-4" />
+                    <svg
+                      width="14"
+                      height="14"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.5"
+                      stroke-linecap="square"
+                      aria-hidden="true"
+                    >
+                      <path d="M8 13V3.5M4 7.5L8 3.5l4 4" />
+                    </svg>
                   </Show>
                 </button>
               </div>
@@ -952,7 +965,7 @@ export function ChatPanel(props: ChatPanelProps) {
           <div class="flex h-10 items-center justify-between border-b border-white/15 px-4">
             <h2
               id="chat-auth-title"
-              class="status-label text-[11px] font-medium uppercase tracking-[0.08em] text-white/80"
+              class="status-label select-none text-[11px] font-medium uppercase tracking-[0.08em] text-white/80"
             >
               Sign in
             </h2>
@@ -960,7 +973,7 @@ export function ChatPanel(props: ChatPanelProps) {
               type="button"
               onClick={closeAuthDialog}
               aria-label="Close dialog"
-              class="-mr-2.5 flex h-10 w-10 cursor-pointer items-center justify-center text-white/60 transition-colors hover:bg-[var(--control-muted)] hover:text-white [@media(hover:hover)_and_(pointer:fine)]:-mr-1.5 [@media(hover:hover)_and_(pointer:fine)]:h-7 [@media(hover:hover)_and_(pointer:fine)]:w-7"
+              class="-mr-2.5 flex h-10 w-10 cursor-pointer items-center justify-center text-white/60 hover:text-white fine:-mr-1.5 fine:h-7 fine:w-7"
             >
               <svg
                 width="14"
@@ -981,17 +994,17 @@ export function ChatPanel(props: ChatPanelProps) {
               type="button"
               disabled={discordBusy()}
               onClick={startDiscordLogin}
-              class="flex h-11 w-full cursor-pointer items-center justify-center gap-2 border border-white/20 bg-transparent px-3 text-xs font-medium text-white transition-colors hover:border-white/40 hover:bg-[var(--control-muted)] disabled:cursor-not-allowed disabled:opacity-50 [@media(hover:hover)_and_(pointer:fine)]:h-9"
+              class="flex h-11 w-full cursor-pointer items-center justify-center gap-2 border border-white/20 bg-transparent px-3 text-xs font-medium text-white hover:border-white disabled:cursor-not-allowed disabled:opacity-50 fine:h-9"
             >
               <DiscordGlyph class="h-4 w-4" />
-              <span>
+              <span class="select-none">
                 {discordBusy()
                   ? "Waiting for Discord…"
                   : "Sign in with Discord"}
               </span>
             </button>
 
-            <div class="flex items-center gap-3 text-[11px] uppercase tracking-[0.08em] text-white/45">
+            <div class="flex select-none items-center gap-3 text-[11px] uppercase tracking-[0.08em] text-white/45">
               <span class="h-px flex-1 bg-white/15" />
               <span>or</span>
               <span class="h-px flex-1 bg-white/15" />
@@ -1010,11 +1023,11 @@ export function ChatPanel(props: ChatPanelProps) {
                 placeholder="Guest username"
                 aria-label="Guest username"
                 autocomplete="off"
-                class="h-11 w-full border-b border-white/20 bg-transparent px-0 text-base text-white placeholder:text-white/45 transition-colors focus:border-white focus:outline-none [@media(hover:hover)_and_(pointer:fine)]:h-9 [@media(hover:hover)_and_(pointer:fine)]:text-[13px]"
+                class="h-11 w-full border-b border-white/20 bg-transparent px-0 text-base text-white placeholder:text-white/45 focus:border-white focus:outline-none fine:h-9 fine:text-[13px]"
               />
               <Show when={dialogError()}>
                 {(err) => (
-                  <p role="alert" class="text-xs text-[#fb2c36]">
+                  <p role="alert" class="select-none text-xs text-[#fb2c36]">
                     {err()}
                   </p>
                 )}
@@ -1024,14 +1037,14 @@ export function ChatPanel(props: ChatPanelProps) {
                   <button
                     type="button"
                     onClick={signOut}
-                    class="flex h-11 cursor-pointer items-center px-1 text-xs text-white/60 transition-colors hover:text-white [@media(hover:hover)_and_(pointer:fine)]:h-9"
+                    class="flex h-11 cursor-pointer select-none items-center px-1 text-xs text-white/60 hover:text-white fine:h-9"
                   >
                     Sign out
                   </button>
                 </Show>
                 <button
                   type="submit"
-                  class="flex h-11 cursor-pointer items-center justify-center bg-white px-4 text-xs font-medium text-zinc-950 transition-colors hover:bg-white/90 [@media(hover:hover)_and_(pointer:fine)]:h-9"
+                  class="flex h-11 cursor-pointer select-none items-center justify-center bg-white px-4 text-xs font-medium text-zinc-950 hover:bg-white/90 fine:h-9"
                 >
                   Continue
                 </button>
