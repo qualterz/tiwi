@@ -1,0 +1,2 @@
+[alias]
+dst = "run --profile dst --bin tiwi-dst --"

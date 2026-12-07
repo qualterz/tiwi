@@ -1,6 +1,8 @@
 mod suite;
+mod trace;
 
-pub use suite::run_seed;
+pub use suite::{RunConfig, run_seed};
+pub use trace::{TraceSummary, TraceWriter};
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -9,21 +11,25 @@ use std::fmt::Write as _;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::AddAssign;
+use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::{Duration, Instant};
+
+use trace::{EventRow, SampleRow, TraceBuffer};
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use str0m::change::{SdpAnswer, SdpPendingOffer};
+use str0m::channel::ChannelId;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc, RtcConfig};
 use tokio::sync::mpsc;
 
-use crate::relay::metrics::{RelayMetrics, ShardCounters};
-use crate::relay::net::BoundCandidates;
-use crate::relay::packetize::{DirectVideoConfig, EncodedFrame, FramePacketizer, VideoCodec};
-use crate::relay::{
+use tiwi_daemon::relay::metrics::{RelayMetrics, ShardCounters};
+use tiwi_daemon::relay::net::BoundCandidates;
+use tiwi_daemon::relay::packetize::{DirectVideoConfig, EncodedFrame, FramePacketizer, VideoCodec};
+use tiwi_daemon::relay::{
     ShardPacer, UdpTransport, ViewerSession, build_viewer_session, close_viewer,
     compute_shard_deadline, drain_shard_udp, fanout_rtp_shard, sync_shard_stats,
     tick_and_reap_viewers,
@@ -80,6 +86,13 @@ impl RateLimit {
             burst_bytes: burst_bytes as f64,
         }
     }
+
+    fn cap_bps(&self) -> Option<f64> {
+        match *self {
+            Self::Unlimited => None,
+            Self::Queue { mbps, .. } | Self::Policer { mbps, .. } => Some(mbps * 1_000_000.0),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -98,12 +111,8 @@ enum Loss {
 enum Jitter {
     #[default]
     None,
-    Uniform(f64),
     /// Heavy-tailed log-normal jitter (`median_ms * exp(sigma * Z)`), capped at `12 * median_ms`.
-    LogNormal {
-        median_ms: f64,
-        sigma: f64,
-    },
+    LogNormal { median_ms: f64, sigma: f64 },
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -144,16 +153,6 @@ impl Link {
 
     fn delay(mut self, base_ms: f64) -> Self {
         self.base_delay_ms = base_ms.max(0.0);
-        self
-    }
-
-    fn delay_uniform(mut self, base_ms: f64, jitter_ms: f64) -> Self {
-        self.base_delay_ms = base_ms.max(0.0);
-        self.jitter = if jitter_ms > 0.0 {
-            Jitter::Uniform(jitter_ms)
-        } else {
-            Jitter::None
-        };
         self
     }
 
@@ -202,6 +201,10 @@ struct Drops {
 }
 
 impl Drops {
+    fn total(self) -> u64 {
+        self.mtu + self.queue + self.policer + self.loss + self.blackout + self.recv_buf
+    }
+
     fn delta_since(self, prev: Self) -> Self {
         Self {
             mtu: self.mtu.saturating_sub(prev.mtu),
@@ -235,6 +238,25 @@ fn derive_seed(seed: u64, tag: &str) -> u64 {
     h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^ (h >> 31)
+}
+
+pub(crate) fn sample_standard_normal(rng: &mut impl Rng) -> f64 {
+    let u1 = rng.gen_range(1e-12f64..1.0f64);
+    let u2 = rng.gen_range(0.0f64..1.0f64);
+    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+}
+
+pub(crate) fn sample_lognormal(rng: &mut impl Rng, median: f64, sigma: f64) -> f64 {
+    if sigma <= 0.0 {
+        return median.max(0.0);
+    }
+    let z = sample_standard_normal(rng);
+    (median * (sigma * z).exp()).max(0.0)
+}
+
+pub(crate) fn sample_exponential(rng: &mut impl Rng, mean: f64) -> f64 {
+    let u = rng.gen_range(1e-12f64..1.0f64);
+    -mean.max(1e-6) * u.ln()
 }
 
 /// RFC 7983 / RFC 5761 UDP demux: distinguishes RTP media from STUN/DTLS/RTCP control packets
@@ -426,15 +448,11 @@ impl LinkState {
 
         let jitter_ms = match self.cfg.jitter {
             Jitter::None => 0.0,
-            Jitter::Uniform(max_ms) => ch.rng.gen_range(0.0..=max_ms),
             Jitter::LogNormal { median_ms, sigma } if sigma <= 0.0 => {
                 ch.rng.gen_range(0.0..=median_ms)
             }
             Jitter::LogNormal { median_ms, sigma } => {
-                let u1 = ch.rng.r#gen::<f64>().max(1e-12);
-                let u2 = ch.rng.r#gen::<f64>();
-                let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
-                (median_ms * (z * sigma).exp()).clamp(0.0, median_ms * 12.0)
+                sample_lognormal(&mut ch.rng, median_ms, sigma).min(median_ms * 12.0)
             }
         };
         let delay_ms =
@@ -507,6 +525,8 @@ struct Net {
     next_seq: u64,
     host_recv_buf: VecDeque<(SocketAddr, Vec<u8>)>,
     retired_viewer_drops: Drops,
+    host_tx_bytes_total: u64,
+    host_tx_pkts_total: u64,
 }
 
 impl Net {
@@ -532,6 +552,8 @@ impl Net {
             next_seq: 0,
             host_recv_buf: VecDeque::new(),
             retired_viewer_drops: Drops::default(),
+            host_tx_bytes_total: 0,
+            host_tx_pkts_total: 0,
         }
     }
 
@@ -588,6 +610,8 @@ impl Net {
     }
 
     fn send_from_host(&mut self, data: &[u8], dest: SocketAddr) {
+        self.host_tx_bytes_total += data.len() as u64;
+        self.host_tx_pkts_total += 1;
         let Some(d) = self
             .host_uplink
             .sample(self.now, data.len(), is_rtp_media(data))
@@ -721,9 +745,11 @@ struct Source {
     fps: u32,
     gop_frames: u32,
     keyframe_mult: f64,
+    vbr_sigma: f64,
     frame_jitter_ms: f64,
-    stall_every: Option<Duration>,
+    stall_poisson_mean: Option<Duration>,
     stall_duration: Duration,
+    stall_dur_sigma: f64,
     stall_stop_at: Option<Duration>,
     /// `None` = direct ingest mode (ignores PLIs); `Some(d)` = PLI-capable ingest cooldown.
     pli_cooldown: Option<Duration>,
@@ -737,9 +763,11 @@ impl Source {
             fps,
             gop_frames: fps.saturating_mul(2).max(1),
             keyframe_mult: 5.0,
+            vbr_sigma: 0.0,
             frame_jitter_ms: 0.0,
-            stall_every: None,
+            stall_poisson_mean: None,
             stall_duration: Duration::from_millis(200),
+            stall_dur_sigma: 0.0,
             stall_stop_at: None,
             pli_cooldown: None,
         }
@@ -750,14 +778,20 @@ impl Source {
         self
     }
 
+    fn vbr_sigma(mut self, sigma: f64) -> Self {
+        self.vbr_sigma = sigma.clamp(0.0, 1.0);
+        self
+    }
+
     fn frame_jitter_ms(mut self, jitter_ms: f64) -> Self {
         self.frame_jitter_ms = jitter_ms.max(0.0);
         self
     }
 
-    fn stall_every(mut self, every: Duration, duration: Duration) -> Self {
-        self.stall_every = Some(every);
-        self.stall_duration = duration;
+    fn stall_poisson(mut self, mean_interval: Duration, median_dur: Duration, sigma: f64) -> Self {
+        self.stall_poisson_mean = Some(mean_interval.max(Duration::from_millis(250)));
+        self.stall_duration = median_dur.max(Duration::from_millis(20));
+        self.stall_dur_sigma = sigma.clamp(0.0, 1.2);
         self
     }
 
@@ -769,6 +803,25 @@ impl Source {
     fn pli_cooldown(mut self, cooldown: Duration) -> Self {
         self.pli_cooldown = Some(cooldown);
         self
+    }
+
+    fn frame_sizes(&self) -> (usize, usize) {
+        let fps = self.fps.max(1);
+        let gop = self.gop_frames.max(1) as f64;
+        let bytes_per_sec = self.bitrate_kbps as f64 * 1_000.0 / 8.0;
+        let avg_bytes = bytes_per_sec / fps as f64;
+        let keyframe_bytes = (avg_bytes * self.keyframe_mult.clamp(1.0, gop))
+            .min(bytes_per_sec) // loose 1.0s OBS VBV sanity cap
+            .round()
+            .max(1_000.0) as usize;
+        let pframe_bytes = if gop > 1.0 {
+            ((avg_bytes * gop - keyframe_bytes as f64) / (gop - 1.0))
+                .round()
+                .max(200.0) as usize
+        } else {
+            keyframe_bytes
+        };
+        (keyframe_bytes, pframe_bytes)
     }
 }
 
@@ -794,21 +847,11 @@ struct SourceState {
 impl SourceState {
     fn new(cfg: Source, start: Instant, seed: u64) -> Self {
         let fps = cfg.fps.max(1);
-        let gop = cfg.gop_frames.max(1) as f64;
-        let avg_bytes = (cfg.bitrate_kbps as f64 * 1_000.0 / 8.0) / fps as f64;
-        let keyframe_bytes = (avg_bytes * cfg.keyframe_mult.clamp(1.0, gop))
-            .round()
-            .max(1_000.0) as usize;
-        let pframe_bytes = if gop > 1.0 {
-            ((avg_bytes * gop - keyframe_bytes as f64) / (gop - 1.0))
-                .round()
-                .max(200.0) as usize
-        } else {
-            keyframe_bytes
-        };
-        Self {
-            next_stall_at: cfg.stall_every.map(|d| start + d),
-            stall_stop_at: cfg.stall_stop_at.map(|d| start + d),
+        let (keyframe_bytes, pframe_bytes) = cfg.frame_sizes();
+        let stall_stop_at = cfg.stall_stop_at.map(|d| start + d);
+        let mut s = Self {
+            next_stall_at: None,
+            stall_stop_at,
             cfg,
             rng: StdRng::seed_from_u64(derive_seed(seed, "source")),
             frame_interval: Duration::from_secs_f64(1.0 / fps as f64),
@@ -823,7 +866,17 @@ impl SourceState {
             stalled_frames: 0,
             pending_pli: false,
             last_pli_at: None,
-        }
+        };
+        s.next_stall_at = s.schedule_next_stall(start);
+        s
+    }
+
+    fn schedule_next_stall(&mut self, from: Instant) -> Option<Instant> {
+        let mean = self.cfg.stall_poisson_mean?;
+        let wait_s = sample_exponential(&mut self.rng, mean.as_secs_f64()).clamp(0.5, 120.0);
+        let next = from + Duration::from_secs_f64(wait_s);
+        self.stall_stop_at
+            .map_or(Some(next), |stop| (next < stop).then_some(next))
     }
 
     fn video_config(&self) -> DirectVideoConfig {
@@ -834,6 +887,11 @@ impl SourceState {
                 0, 0, 0, 1, 0x68, 0xEB, 0xEC, 0xB2, // PPS
             ],
         }
+    }
+
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
+        self.cfg.bitrate_kbps = bitrate_kbps.max(100);
+        (self.keyframe_bytes, self.pframe_bytes) = self.cfg.frame_sizes();
     }
 
     fn request_pli(&mut self, now: Instant) -> bool {
@@ -883,7 +941,8 @@ impl SourceState {
         self.next_frame_at = target.max(now + Duration::from_millis(1));
     }
 
-    fn poll(&mut self, now: Instant, out: &mut Vec<EncodedFrame>) {
+    /// Returns `Some(stall_duration)` when an encoder stall starts during this poll.
+    fn poll(&mut self, now: Instant, out: &mut Vec<EncodedFrame>) -> Option<Duration> {
         out.clear();
         while self.next_audio_at <= now {
             let pts = self.audio_idx as i64;
@@ -900,7 +959,7 @@ impl SourceState {
         }
         if let Some(until) = self.stall_until {
             if now < until {
-                return;
+                return None;
             }
             self.stall_until = None;
             let burst = self.stalled_frames.min(16);
@@ -910,7 +969,7 @@ impl SourceState {
             }
             self.nominal_frame_at = now;
             self.schedule_next_frame(now);
-            return;
+            return None;
         }
         if let Some(stall_at) = self.next_stall_at
             && now >= stall_at
@@ -918,23 +977,30 @@ impl SourceState {
             if self.stall_stop_at.is_some_and(|stop| now >= stop) {
                 self.next_stall_at = None;
             } else {
-                self.stalled_frames = (self.cfg.stall_duration.as_secs_f64()
-                    / self.frame_interval.as_secs_f64())
-                .round()
-                .max(1.0) as u32;
-                self.stall_until = Some(now + self.cfg.stall_duration);
-                self.next_stall_at = self
-                    .cfg
-                    .stall_every
-                    .map(|d| now + self.cfg.stall_duration + d)
-                    .filter(|&next| self.stall_stop_at.is_none_or(|stop| next < stop));
-                return;
+                let dur = if self.cfg.stall_dur_sigma > 0.0 {
+                    let ms = sample_lognormal(
+                        &mut self.rng,
+                        self.cfg.stall_duration.as_secs_f64() * 1_000.0,
+                        self.cfg.stall_dur_sigma,
+                    )
+                    .clamp(30.0, 1_500.0);
+                    Duration::from_secs_f64(ms / 1_000.0)
+                } else {
+                    self.cfg.stall_duration
+                };
+                self.stalled_frames = (dur.as_secs_f64() / self.frame_interval.as_secs_f64())
+                    .round()
+                    .max(1.0) as u32;
+                self.stall_until = Some(now + dur);
+                self.next_stall_at = self.schedule_next_stall(now + dur);
+                return Some(dur);
             }
         }
         while self.next_frame_at <= now {
             out.push(self.make_video_frame());
             self.schedule_next_frame(now);
         }
+        None
     }
 
     fn make_video_frame(&mut self) -> EncodedFrame {
@@ -943,10 +1009,20 @@ impl SourceState {
             .is_multiple_of(self.cfg.gop_frames.max(1) as u64)
             || self.pending_pli;
         self.pending_pli = false;
-        let size = if is_kf {
+        let base_size = if is_kf {
             self.keyframe_bytes
         } else {
             self.pframe_bytes
+        };
+        let size = if self.cfg.vbr_sigma > 0.0 {
+            let mult = if is_kf {
+                sample_lognormal(&mut self.rng, 1.0, self.cfg.vbr_sigma * 0.35).clamp(0.80, 1.30)
+            } else {
+                sample_lognormal(&mut self.rng, 1.0, self.cfg.vbr_sigma).clamp(0.40, 2.50)
+            };
+            (base_size as f64 * mult).round().max(200.0) as usize
+        } else {
+            base_size
         };
         let mut data = vec![0xAAu8; size + 5];
         data[0..4].copy_from_slice(&[0, 0, 0, 1]);
@@ -1049,7 +1125,6 @@ struct ViewerTelemetry {
     frames_decodable: u64,
     frames_expected: u64,
     max_freeze_ms: u64,
-    freezes_over_250ms: u64,
     plis_sent: u64,
     rtt_samples_ms: Vec<u64>,
     e2e_latency_ms: Vec<u64>,
@@ -1103,14 +1178,34 @@ struct CompletedFrame {
     emitted_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewerStall {
+    None,
+    ReadOnly,
+    Frozen,
+}
+
+impl ViewerStall {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ReadOnly => "read_only",
+            Self::Frozen => "frozen",
+        }
+    }
+}
+
 struct Viewer {
     id: String,
     expect_connect: bool,
     local_addr: SocketAddr,
     rtc: Rtc,
     next_timeout: Instant,
-    connected: bool,
-    stalled_read: bool,
+    stall: ViewerStall,
+    player_channel: ChannelId,
+    player_channel_open: bool,
+    media_paused: bool,
+    pending_pause: Option<bool>,
     video_mid: Option<Mid>,
     audio_mid: Option<Mid>,
     audio_pts: Vec<Pt>,
@@ -1140,6 +1235,7 @@ impl Viewer {
         let mut change = rtc.sdp_api();
         let video_mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
         let audio_mid = change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+        let player_channel = change.add_channel("player".to_string());
         let (offer, pending) = change.apply().unwrap();
 
         let v = Self {
@@ -1148,8 +1244,11 @@ impl Viewer {
             local_addr,
             rtc,
             next_timeout: now,
-            connected: false,
-            stalled_read: false,
+            stall: ViewerStall::None,
+            player_channel,
+            player_channel_open: false,
+            media_paused: false,
+            pending_pause: None,
             video_mid: Some(video_mid),
             audio_mid: Some(audio_mid),
             audio_pts: Vec::new(),
@@ -1207,6 +1306,10 @@ impl Viewer {
             })
     }
 
+    fn is_connected(&self) -> bool {
+        self.telemetry.connected_at.is_some()
+    }
+
     fn handle_timeout(&mut self, now: Instant) {
         if now >= self.next_timeout && self.rtc.is_alive() {
             let _ = self.rtc.handle_input(Input::Timeout(now));
@@ -1217,9 +1320,10 @@ impl Viewer {
             .last_decoded_frame_at
             .or(self.telemetry.connected_at)
             .is_some_and(|last| now.saturating_duration_since(last) >= Duration::from_millis(500));
-        if self.connected
+        if self.is_connected()
             && self.rtc.is_alive()
-            && !self.stalled_read
+            && self.stall == ViewerStall::None
+            && !self.media_paused
             && (frozen || self.needs_keyframe)
             && let Some(mid) = self.video_mid
             && self
@@ -1237,9 +1341,6 @@ impl Viewer {
         if let Some(prev) = self.last_decoded_frame_at {
             let gap_ms = now.saturating_duration_since(prev).as_millis() as u64;
             self.telemetry.max_freeze_ms = self.telemetry.max_freeze_ms.max(gap_ms);
-            if gap_ms > 250 {
-                self.telemetry.freezes_over_250ms += 1;
-            }
         }
     }
 
@@ -1334,8 +1435,15 @@ impl Viewer {
                 }
                 Ok(Output::Transmit(t)) => net.borrow_mut().send_from_viewer(&self.id, &t.contents),
                 Ok(Output::Event(Event::Connected)) => {
-                    self.connected = true;
                     self.telemetry.connected_at = Some(now);
+                }
+                Ok(Output::Event(Event::ChannelOpen(cid, _))) => {
+                    if cid == self.player_channel {
+                        self.player_channel_open = true;
+                        if let Some(paused) = self.pending_pause.take() {
+                            self.send_pause(paused);
+                        }
+                    }
                 }
                 Ok(Output::Event(Event::MediaAdded(m))) => {
                     if m.kind == MediaKind::Video {
@@ -1405,17 +1513,40 @@ impl Viewer {
 
     fn finalize_freeze(&mut self, end: Instant) {
         self.flush_jitter_buffer(end);
-        if !self.connected {
+        let Some(conn) = self.telemetry.connected_at else {
             return;
-        }
+        };
         if self.last_decoded_frame_at.is_some() {
             self.record_freeze_gap(end);
-        } else if let Some(conn) = self.telemetry.connected_at {
+        } else {
             let gap_ms = end.saturating_duration_since(conn).as_millis() as u64;
             if gap_ms > 500 {
                 self.telemetry.max_freeze_ms = self.telemetry.max_freeze_ms.max(gap_ms);
-                self.telemetry.freezes_over_250ms += 1;
             }
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        self.media_paused = paused;
+        if !paused {
+            self.last_decoded_frame_at = None;
+            self.needs_keyframe = false;
+        }
+        if self.player_channel_open {
+            self.send_pause(paused);
+        } else {
+            self.pending_pause = Some(paused);
+        }
+    }
+
+    fn send_pause(&mut self, paused: bool) {
+        if let Some(mut ch) = self.rtc.channel(self.player_channel) {
+            let msg: &[u8] = if paused {
+                br#"{"paused":true}"#
+            } else {
+                br#"{"paused":false}"#
+            };
+            let _ = ch.write(false, msg);
         }
     }
 
@@ -1462,13 +1593,16 @@ enum Action {
     SetHostUplinkLoss(Loss),
     SetHostBlackout(bool),
     SetHostWouldBlock(f64),
+    SetSourceBitrate(u32),
     RebindViewer { id: String, new_port: u16 },
-    StallViewerRead { id: String, stalled: bool },
+    SetViewerStall { id: String, stall: ViewerStall },
+    SetViewerPaused { id: String, paused: bool },
 }
 
 struct TimelineTick {
     t_secs: u64,
     active_viewers: usize,
+    active_unpaused_viewers: usize,
     tx_mbps: f64,
     host_queue_delay_ms: f64,
     decodable_frame_pct: f64,
@@ -1657,6 +1791,11 @@ impl Report {
 struct World {
     duration: Duration,
     seed: u64,
+    run_meta_detail: String,
+    trace: Option<Arc<TraceWriter>>,
+    sample_interval: Duration,
+    max_peers: usize,
+    max_uplink_mbps: f64,
     source: Source,
     host_uplink: Link,
     host_downlink: Link,
@@ -1669,12 +1808,34 @@ impl World {
         Self {
             duration,
             seed,
+            run_meta_detail: String::new(),
+            trace: None,
+            sample_interval: Duration::from_millis(100),
+            max_peers: 0,
+            max_uplink_mbps: 0.0,
             source: Source::cbr(8_000, 60),
             host_uplink: Link::new(),
             host_downlink: Link::new(),
             viewers: Vec::new(),
             actions: Vec::new(),
         }
+    }
+
+    fn run_meta_detail(mut self, detail: impl Into<String>) -> Self {
+        self.run_meta_detail = detail.into();
+        self
+    }
+
+    fn trace(mut self, trace: Option<Arc<TraceWriter>>, sample_interval: Duration) -> Self {
+        self.trace = trace;
+        self.sample_interval = sample_interval.max(Duration::from_millis(1));
+        self
+    }
+
+    fn admission(mut self, max_peers: usize, max_uplink_mbps: f64) -> Self {
+        self.max_peers = max_peers;
+        self.max_uplink_mbps = max_uplink_mbps.max(0.0);
+        self
     }
 
     fn source(mut self, source: Source) -> Self {
@@ -1705,7 +1866,7 @@ impl World {
     fn run_checked(
         self,
         mut on_tick: impl FnMut(&LiveState<'_>) -> Result<(), String>,
-    ) -> Result<Report, (String, Report)> {
+    ) -> Result<Report, Box<(String, Report)>> {
         enum Scheduled {
             Disconnect(String),
             Action(Action),
@@ -1771,14 +1932,36 @@ impl World {
 
         let (mut events, mut timeline) = (Vec::new(), Vec::new());
         let (mut total_ticks, mut congested_ticks) = (0u64, 0u64);
-        let (mut relay_udp_drops, mut relay_pacer_drops, mut relay_send_errors) =
-            (0u64, 0u64, 0u64);
-        let (mut relay_plis, mut prev_relay_plis) = (0u64, 0u64);
+        let mut prev_relay_plis = 0u64;
         let mut prev_host_drops = Drops::default();
+
+        let seed = self.seed;
+        let sample_interval = self.sample_interval;
+        let max_peers = self.max_peers;
+        let max_uplink_mbps = self.max_uplink_mbps;
+        let mut trace_buf = self.trace.map(TraceBuffer::new);
+        let mut run = RunCounters::default();
+        let mut rtt_scratch: Vec<u64> = Vec::new();
+
+        let elapsed_ms = |t: Instant| t.saturating_duration_since(t0).as_millis() as u64;
+        if trace_buf.is_some() {
+            let detail = if self.run_meta_detail.is_empty() {
+                format!(
+                    "bitrate_kbps={} fps={} duration_s={}",
+                    source_bitrate_kbps,
+                    source.cfg.fps,
+                    self.duration.as_secs()
+                )
+            } else {
+                self.run_meta_detail
+            };
+            push_trace_event(&mut trace_buf, seed, 0, "run_start", None, &detail);
+        }
 
         let mut schedule = schedule.into_iter().peekable();
         let mut now = t0;
         let mut next_tick = t0 + Duration::from_secs(1);
+        let mut next_sample = t0;
         let mut abort_err: Option<String> = None;
 
         while now <= end_time {
@@ -1787,52 +1970,212 @@ impl World {
             // 1. Apply scheduled events
             while schedule.peek().is_some_and(|(at, _, _)| *at <= now) {
                 let (_, _, event) = schedule.next().unwrap();
-                let t_ms = now.saturating_duration_since(t0).as_millis() as u64;
+                let t_ms = elapsed_ms(now);
                 match event {
                     Scheduled::Action(Action::SetHostUplink(link)) => {
+                        let detail = format!(
+                            "rate={:?} loss={:?} base_ms={:.1} mtu={:?}",
+                            link.rate, link.loss, link.base_delay_ms, link.mtu
+                        );
                         let mut n = net.borrow_mut();
                         host_blackout_in_tick |= link.blackout;
                         n.host_uplink.set_cfg(link, now);
-                        events.push((t_ms, "host_uplink replaced".into()));
+                        record_event(
+                            &mut events,
+                            &mut trace_buf,
+                            seed,
+                            t_ms,
+                            "host_uplink",
+                            None,
+                            &detail,
+                            "host_uplink replaced".into(),
+                        );
                     }
                     Scheduled::Action(Action::SetHostDownlink(link)) => {
+                        let detail =
+                            format!("loss={:?} base_ms={:.1}", link.loss, link.base_delay_ms);
                         net.borrow_mut().host_downlink.set_cfg(link, now);
-                        events.push((t_ms, "host_downlink replaced".into()));
+                        record_event(
+                            &mut events,
+                            &mut trace_buf,
+                            seed,
+                            t_ms,
+                            "host_downlink",
+                            None,
+                            &detail,
+                            "host_downlink replaced".into(),
+                        );
                     }
                     Scheduled::Action(Action::SetHostUplinkRate(rate)) => {
                         net.borrow_mut().host_uplink.set_rate(rate, now);
-                        events.push((t_ms, format!("host_uplink rate -> {rate:?}")));
+                        let detail = format!("{rate:?}");
+                        record_event(
+                            &mut events,
+                            &mut trace_buf,
+                            seed,
+                            t_ms,
+                            "host_uplink_rate",
+                            None,
+                            &detail,
+                            format!("host_uplink rate -> {detail}"),
+                        );
                     }
                     Scheduled::Action(Action::SetHostUplinkLoss(loss)) => {
                         net.borrow_mut().host_uplink.cfg.loss = loss;
-                        events.push((t_ms, format!("host_uplink loss -> {loss:?}")));
+                        let detail = format!("{loss:?}");
+                        record_event(
+                            &mut events,
+                            &mut trace_buf,
+                            seed,
+                            t_ms,
+                            "host_uplink_loss",
+                            None,
+                            &detail,
+                            format!("host_uplink loss -> {detail}"),
+                        );
                     }
                     Scheduled::Action(Action::SetHostBlackout(blackout)) => {
                         let mut n = net.borrow_mut();
                         n.host_uplink.cfg.blackout = blackout;
                         n.host_downlink.cfg.blackout = blackout;
                         host_blackout_in_tick |= blackout;
-                        events.push((t_ms, format!("host_blackout = {blackout}")));
+                        let detail = if blackout { "true" } else { "false" };
+                        record_event(
+                            &mut events,
+                            &mut trace_buf,
+                            seed,
+                            t_ms,
+                            "host_blackout",
+                            None,
+                            detail,
+                            format!("host_blackout = {detail}"),
+                        );
                     }
                     Scheduled::Action(Action::SetHostWouldBlock(prob)) => {
                         net.borrow_mut().host_would_block_prob = prob.clamp(0.0, 1.0);
-                        events.push((t_ms, format!("host_would_block = {prob:.2}")));
+                        let detail = format!("{prob:.2}");
+                        record_event(
+                            &mut events,
+                            &mut trace_buf,
+                            seed,
+                            t_ms,
+                            "host_wouldblock",
+                            None,
+                            &detail,
+                            format!("host_would_block = {detail}"),
+                        );
+                    }
+                    Scheduled::Action(Action::SetSourceBitrate(kbps)) => {
+                        source.set_bitrate_kbps(kbps);
+                        let detail = format!("{kbps}kbps");
+                        record_event(
+                            &mut events,
+                            &mut trace_buf,
+                            seed,
+                            t_ms,
+                            "source_bitrate",
+                            None,
+                            &detail,
+                            format!("source_bitrate -> {detail}"),
+                        );
                     }
                     Scheduled::Action(Action::RebindViewer { id, new_port }) => {
                         net.borrow_mut().rebind_viewer(&id, new_port);
-                        events.push((t_ms, format!("{id} NAT rebind -> port {new_port}")));
+                        let detail = format!("port={new_port}");
+                        record_event(
+                            &mut events,
+                            &mut trace_buf,
+                            seed,
+                            t_ms,
+                            "nat_rebind",
+                            Some(&id),
+                            &detail,
+                            format!("{id} NAT rebind -> port {new_port}"),
+                        );
                     }
-                    Scheduled::Action(Action::StallViewerRead { id, stalled }) => {
+                    Scheduled::Action(Action::SetViewerStall { id, stall }) => {
                         if let Some(v) = viewers.get_mut(&id) {
-                            v.stalled_read = stalled;
+                            v.stall = stall;
                         }
-                        events.push((t_ms, format!("{id} read_stall = {stalled}")));
+                        let detail = stall.as_str();
+                        record_event(
+                            &mut events,
+                            &mut trace_buf,
+                            seed,
+                            t_ms,
+                            "viewer_stall",
+                            Some(&id),
+                            detail,
+                            format!("{id} stall = {detail}"),
+                        );
+                    }
+                    Scheduled::Action(Action::SetViewerPaused { id, paused }) => {
+                        if let Some(v) = viewers.get_mut(&id) {
+                            v.set_paused(paused);
+                        }
+                        let detail = if paused { "true" } else { "false" };
+                        record_event(
+                            &mut events,
+                            &mut trace_buf,
+                            seed,
+                            t_ms,
+                            "viewer_pause",
+                            Some(&id),
+                            detail,
+                            format!("{id} paused = {detail}"),
+                        );
                     }
                     Scheduled::Spawn(spec) => {
                         debug_assert!(
                             !viewers.contains_key(&spec.id),
                             "duplicate viewer id: {}",
                             spec.id
+                        );
+                        // Production admission control (`max_peers` / `max_uplink_mbps`), matching
+                        // `daemon/src/relay/mod.rs`. Probe viewers ("healthy", "recovery") bypass
+                        // rejection so liveness assertions remain well-defined.
+                        let is_probe = spec.id == "healthy" || spec.id == "recovery";
+                        if !is_probe {
+                            let cur_viewers = relay_sessions.len();
+                            let reject_reason = if max_peers > 0 && cur_viewers >= max_peers {
+                                Some(format!("max_peers={max_peers}"))
+                            } else if max_uplink_mbps > 0.0 {
+                                let in_kbps = {
+                                    let k = metrics.in_kbps(now);
+                                    if k > 0.0 {
+                                        k
+                                    } else {
+                                        source.cfg.bitrate_kbps as f64
+                                    }
+                                };
+                                let projected_mbps = (in_kbps * (cur_viewers + 1) as f64) / 1000.0;
+                                (projected_mbps > max_uplink_mbps).then(|| {
+                                    format!(
+                                        "max_uplink_mbps={max_uplink_mbps:.1} projected={projected_mbps:.1}"
+                                    )
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = reject_reason {
+                                run.offers_rejected_total += 1;
+                                metrics.record_offer_rejected();
+                                record_event(
+                                    &mut events,
+                                    &mut trace_buf,
+                                    seed,
+                                    t_ms,
+                                    "offer_rejected",
+                                    Some(&spec.id),
+                                    &reason,
+                                    format!("{} rejected ({reason})", spec.id),
+                                );
+                                continue;
+                            }
+                        }
+                        let spawn_detail = format!(
+                            "expect_connect={} down_rate={:?} down_delay_ms={:.1}",
+                            spec.expect_connect, spec.downlink.rate, spec.downlink.base_delay_ms
                         );
                         let idx = next_ip;
                         next_ip = next_ip.wrapping_add(1);
@@ -1874,6 +2217,14 @@ impl World {
                                 if t_ms > 0 {
                                     events.push((t_ms, format!("{} joined", spec.id)));
                                 }
+                                push_trace_event(
+                                    &mut trace_buf,
+                                    seed,
+                                    t_ms,
+                                    "viewer_join",
+                                    Some(&spec.id),
+                                    &spawn_detail,
+                                );
                             }
                             _ => net.borrow_mut().remove_viewer(&spec.id),
                         }
@@ -1881,6 +2232,17 @@ impl World {
                     Scheduled::Disconnect(id) => {
                         if let Some(mut v) = viewers.remove(&id) {
                             v.finalize_freeze(now);
+                            run.retired_frames_decodable += v.telemetry.frames_decodable;
+                            run.retired_frames_expected += v.telemetry.frames_expected;
+                            run.retired_audio_rx += v.telemetry.audio_pkts_rx;
+                            if id == "healthy" {
+                                run.healthy_retired = Some(RetiredHealthy {
+                                    frames_decodable: v.telemetry.frames_decodable,
+                                    frames_expected: v.telemetry.frames_expected,
+                                    audio_rx: v.telemetry.audio_pkts_rx,
+                                    max_freeze_ms: v.telemetry.max_freeze_ms,
+                                });
+                            }
                             let survived = viewer_survived(&v, &relay_sessions);
                             let _ = v.rtc.close();
                             v.drain(now, &sent_frame_pkts, &net);
@@ -1896,7 +2258,16 @@ impl World {
                             sync_shard_stats(&relay_sessions, &mut pacer, &counters);
                         }
                         net.borrow_mut().remove_viewer(&id);
-                        events.push((t_ms, format!("{id} disconnected")));
+                        record_event(
+                            &mut events,
+                            &mut trace_buf,
+                            seed,
+                            t_ms,
+                            "viewer_leave",
+                            Some(&id),
+                            "scheduled",
+                            format!("{id} disconnected"),
+                        );
                     }
                 }
             }
@@ -1919,7 +2290,10 @@ impl World {
 
             // 3. Step real str0m viewers
             for (vid, v) in &mut viewers {
-                if !v.stalled_read {
+                if v.stall == ViewerStall::Frozen {
+                    continue;
+                }
+                if v.stall == ViewerStall::None {
                     loop {
                         let pkt = net.borrow_mut().pop_viewer_packet(vid);
                         let Some((src, data)) = pkt else { break };
@@ -1932,22 +2306,49 @@ impl World {
             }
 
             // 4. Step media source -> real FramePacketizer -> real fanout_rtp_shard
-            let mut saw_pli = false;
+            let mut saw_pli = counters.force_pli.swap(false, AtomicOrdering::Relaxed);
             while pli_rx.try_recv().is_ok() {
                 saw_pli = true;
             }
             if saw_pli && source.request_pli(now) {
-                relay_plis += 1;
+                run.relay_plis += 1;
+                push_trace_event(
+                    &mut trace_buf,
+                    seed,
+                    elapsed_ms(now),
+                    "pli_sent",
+                    None,
+                    "relay",
+                );
             }
-            source.poll(now, &mut frames_buf);
+            if let Some(stall_dur) = source.poll(now, &mut frames_buf)
+                && trace_buf.is_some()
+            {
+                let detail = format!("dur_ms={}", stall_dur.as_millis());
+                push_trace_event(
+                    &mut trace_buf,
+                    seed,
+                    elapsed_ms(now),
+                    "encoder_stall",
+                    None,
+                    &detail,
+                );
+            }
             if !frames_buf.is_empty() {
                 let transport = HostTransport(&net);
                 for frame in &frames_buf {
+                    if frame.is_video {
+                        run.in_frames_total += 1;
+                        if frame.is_keyframe {
+                            run.in_keyframes_total += 1;
+                        }
+                    }
                     packetizer.packetize(frame, now, &mut rtp_buf);
                     if !frame.is_video {
                         for (vid, session) in &relay_sessions {
                             if session.connected
                                 && session.rtc.is_alive()
+                                && !session.media_paused
                                 && !session.awaiting_keyframe
                                 && let Some(v) = viewers.get_mut(vid)
                             {
@@ -1975,6 +2376,7 @@ impl World {
                         for (vid, session) in &relay_sessions {
                             if session.connected
                                 && session.rtc.is_alive()
+                                && !session.media_paused
                                 && (!session.awaiting_keyframe || frame.is_keyframe)
                                 && let Some(v) = viewers.get_mut(vid)
                             {
@@ -1984,6 +2386,8 @@ impl World {
                         }
                     }
                     for pkt in &rtp_buf {
+                        run.in_bytes_total += pkt.payload.len() as u64;
+                        run.in_pkts_total += 1;
                         metrics.record_in(pkt.payload.len());
                         fanout_rtp_shard(
                             now,
@@ -2019,19 +2423,24 @@ impl World {
                 next_tick += Duration::from_secs(1);
                 total_ticks += 1;
 
-                let (out_bytes, drops, connected, congested_viewers) = collect_relay_drops(
-                    &counters,
-                    &mut relay_udp_drops,
-                    &mut relay_pacer_drops,
-                    &mut relay_send_errors,
-                );
+                let (out_bytes, drops, connected, congested_viewers) =
+                    collect_relay_drops(&counters, &mut run);
 
                 if let Some(new_cong) = metrics.update_congestion(now, connected, congested_viewers)
                 {
                     congested = new_cong;
                     pacer.set_congested(congested);
-                    let t_ms = now.saturating_duration_since(t0).as_millis() as u64;
-                    events.push((t_ms, format!("relay congested = {congested}")));
+                    let detail = if congested { "true" } else { "false" };
+                    record_event(
+                        &mut events,
+                        &mut trace_buf,
+                        seed,
+                        elapsed_ms(now),
+                        "relay_congested",
+                        None,
+                        detail,
+                        format!("relay congested = {detail}"),
+                    );
                 }
                 if congested {
                     congested_ticks += 1;
@@ -2059,15 +2468,27 @@ impl World {
                 let delta_drops = cur_host_drops.delta_since(prev_host_drops);
                 prev_host_drops = cur_host_drops;
 
-                let d_plis = relay_plis.saturating_sub(prev_relay_plis);
-                prev_relay_plis = relay_plis;
+                let d_plis = run.relay_plis.saturating_sub(prev_relay_plis);
+                prev_relay_plis = run.relay_plis;
 
                 let in_blackout = host_blk || host_blackout_in_tick;
                 host_blackout_in_tick = host_blk;
 
+                let active_unpaused_viewers = relay_sessions
+                    .iter()
+                    .filter(|(vid, s)| {
+                        s.connected
+                            && !s.media_paused
+                            && viewers
+                                .get(*vid)
+                                .is_some_and(|v| v.stall != ViewerStall::Frozen)
+                    })
+                    .count();
+
                 timeline.push(TimelineTick {
                     t_secs: total_ticks,
                     active_viewers: connected,
+                    active_unpaused_viewers,
                     tx_mbps: out_bytes as f64 * 8.0 / 1_000_000.0,
                     host_queue_delay_ms,
                     decodable_frame_pct: pct(d_fd, d_fde),
@@ -2079,21 +2500,9 @@ impl World {
                     in_blackout,
                 });
 
-                let cleanup_ok = relay_sessions.len()
-                    == counters.viewers.load(AtomicOrdering::Relaxed)
-                    && addr_to_viewer
-                        .values()
-                        .all(|vid| relay_sessions.contains_key(vid));
-                let unreaped_dead_handshakes = viewers
-                    .iter()
-                    .filter(|(id, v)| {
-                        !v.expect_connect
-                            && v.telemetry
-                                .joined_at
-                                .is_some_and(|j| j + Duration::from_secs(22) <= now)
-                            && relay_sessions.contains_key(*id)
-                    })
-                    .count();
+                let cleanup_ok = check_cleanup(&relay_sessions, &addr_to_viewer, &counters, &pacer);
+                let unreaped_dead_handshakes =
+                    count_unreaped_dead_handshakes(&viewers, &relay_sessions, now);
                 let mtu_drops = {
                     let n = net.borrow();
                     n.host_uplink.drops.mtu + n.host_downlink.drops.mtu + n.viewer_drops().mtu
@@ -2107,9 +2516,40 @@ impl World {
                     relay_sessions: &relay_sessions,
                 };
                 if let Err(err) = on_tick(&live) {
+                    push_trace_event(
+                        &mut trace_buf,
+                        seed,
+                        elapsed_ms(now),
+                        "invariant_fail",
+                        None,
+                        &err,
+                    );
                     abort_err = Some(err);
                     break;
                 }
+            }
+
+            // 6b. High-resolution Parquet trace sample (default 100ms, only when --trace is enabled)
+            if let Some(tb) = trace_buf.as_mut()
+                && now >= next_sample
+            {
+                while next_sample <= now {
+                    next_sample += sample_interval;
+                }
+                let row = build_sample_row(
+                    seed,
+                    elapsed_ms(now),
+                    now,
+                    &run,
+                    &pacer,
+                    &counters,
+                    &net.borrow(),
+                    &relay_sessions,
+                    congested,
+                    &viewers,
+                    &mut rtt_scratch,
+                );
+                let _ = tb.push_sample(&row);
             }
 
             if now >= end_time {
@@ -2118,6 +2558,9 @@ impl World {
 
             // 7. Jump virtual clock to earliest deadline
             let mut next = end_time.min(source.next_deadline()).min(next_tick);
+            if trace_buf.is_some() {
+                next = next.min(next_sample);
+            }
             if let Some(d) = net.borrow().next_delivery() {
                 next = next.min(d);
             }
@@ -2125,7 +2568,7 @@ impl World {
                 next = next.min(compute_shard_deadline(now, &relay_sessions, &pacer));
             }
             for v in viewers.values() {
-                if v.rtc.is_alive() {
+                if v.rtc.is_alive() && v.stall != ViewerStall::Frozen {
                     next = next.min(v.next_wakeup());
                 }
             }
@@ -2139,24 +2582,24 @@ impl World {
             };
         }
 
-        // Finalize report
-        collect_relay_drops(
-            &counters,
-            &mut relay_udp_drops,
-            &mut relay_pacer_drops,
-            &mut relay_send_errors,
-        );
+        // Flush Parquet trace buffer before finalizing report
+        if let Some(mut tb) = trace_buf {
+            let detail = if abort_err.is_some() { "aborted" } else { "ok" };
+            let _ = tb.push_event(&EventRow {
+                seed,
+                elapsed_ms: elapsed_ms(now),
+                kind: "run_end",
+                target: None,
+                detail,
+            });
+            let _ = tb.flush();
+        }
 
-        let unreaped_dead_handshakes = viewers
-            .iter()
-            .filter(|(id, v)| {
-                !v.expect_connect
-                    && v.telemetry
-                        .joined_at
-                        .is_some_and(|j| j + Duration::from_secs(22) <= end_time)
-                    && relay_sessions.contains_key(*id)
-            })
-            .count();
+        // Finalize report
+        collect_relay_drops(&counters, &mut run);
+
+        let unreaped_dead_handshakes =
+            count_unreaped_dead_handshakes(&viewers, &relay_sessions, end_time);
 
         let mut viewer_reports = retired_viewers;
         for (_, mut v) in viewers {
@@ -2166,15 +2609,12 @@ impl World {
         }
         viewer_reports.sort_by(|a, b| a.id.cmp(&b.id));
 
-        let cleanup_ok = relay_sessions.len() == counters.viewers.load(AtomicOrdering::Relaxed)
-            && addr_to_viewer
-                .values()
-                .all(|vid| relay_sessions.contains_key(vid));
+        let cleanup_ok = check_cleanup(&relay_sessions, &addr_to_viewer, &counters, &pacer);
 
         let mut zero_streak = 0usize;
         let mut had_silent_blackhole = false;
         for t in &timeline {
-            if t.active_viewers > 0 && t.frame_delivery_pct == 0.0 && !t.in_blackout {
+            if t.active_unpaused_viewers > 0 && t.frame_delivery_pct == 0.0 && !t.in_blackout {
                 zero_streak += 1;
                 if zero_streak >= 3 {
                     had_silent_blackhole = true;
@@ -2198,10 +2638,10 @@ impl World {
             host_uplink_drops,
             host_downlink_drops,
             viewer_drops,
-            relay_udp_drops,
-            relay_pacer_drops,
-            relay_send_errors,
-            relay_plis,
+            relay_udp_drops: run.relay_udp_drops,
+            relay_pacer_drops: run.relay_pacer_drops,
+            relay_send_errors: run.relay_send_errors,
+            relay_plis: run.relay_plis,
             congested_pct: if total_ticks > 0 {
                 congested_ticks as f64 / total_ticks as f64 * 100.0
             } else {
@@ -2215,14 +2655,268 @@ impl World {
             timeline,
         };
         match abort_err {
-            Some(err) => Err((err, report)),
+            Some(err) => Err(Box::new((err, report))),
             None => Ok(report),
         }
     }
 }
 
+#[derive(Clone, Copy)]
+struct RetiredHealthy {
+    frames_decodable: u64,
+    frames_expected: u64,
+    audio_rx: u64,
+    max_freeze_ms: u64,
+}
+
+#[derive(Default)]
+struct RunCounters {
+    in_bytes_total: u64,
+    in_pkts_total: u64,
+    in_frames_total: u64,
+    in_keyframes_total: u64,
+    relay_udp_drops: u64,
+    relay_pacer_drops: u64,
+    relay_send_errors: u64,
+    relay_plis: u64,
+    offers_rejected_total: u64,
+    retired_frames_decodable: u64,
+    retired_frames_expected: u64,
+    retired_audio_rx: u64,
+    healthy_retired: Option<RetiredHealthy>,
+}
+
+fn push_trace_event(
+    trace_buf: &mut Option<TraceBuffer>,
+    seed: u64,
+    elapsed_ms: u64,
+    kind: &str,
+    target: Option<&str>,
+    detail: &str,
+) {
+    if let Some(tb) = trace_buf.as_mut() {
+        let _ = tb.push_event(&EventRow {
+            seed,
+            elapsed_ms,
+            kind,
+            target,
+            detail,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_event(
+    events: &mut Vec<(u64, String)>,
+    trace_buf: &mut Option<TraceBuffer>,
+    seed: u64,
+    elapsed_ms: u64,
+    kind: &str,
+    target: Option<&str>,
+    detail: &str,
+    summary_msg: String,
+) {
+    events.push((elapsed_ms, summary_msg));
+    push_trace_event(trace_buf, seed, elapsed_ms, kind, target, detail);
+}
+
+fn loss_to_bps(loss: f32) -> u32 {
+    (loss.clamp(0.0, 1.0) * 10_000.0).round() as u32
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sample_row(
+    seed: u64,
+    elapsed_ms: u64,
+    now: Instant,
+    run: &RunCounters,
+    pacer: &ShardPacer,
+    counters: &ShardCounters,
+    net: &Net,
+    relay_sessions: &BTreeMap<String, ViewerSession>,
+    relay_congested: bool,
+    viewers: &BTreeMap<String, Viewer>,
+    rtt_scratch: &mut Vec<u64>,
+) -> SampleRow {
+    let ps = pacer.snapshot_stats();
+    let (pend_udp_d, pend_pacer_d, pend_send_e) = counters.peek_drops();
+
+    rtt_scratch.clear();
+    let mut rtt_max_us: Option<u64> = None;
+    let mut rtt_delta_max_us: Option<u64> = None;
+    let mut loss_max_bps: Option<u32> = None;
+    let mut viewers_connected = 0u32;
+    let mut viewers_congested = 0u32;
+    for session in relay_sessions.values() {
+        if session.connected {
+            viewers_connected += 1;
+        }
+        if let Some(rtt) = session.last_rtt {
+            let us = rtt.as_micros() as u64;
+            rtt_scratch.push(us);
+            rtt_max_us = Some(rtt_max_us.map_or(us, |m| m.max(us)));
+            if let Some(min_rtt) = session.min_rtt {
+                let delta = us.saturating_sub(min_rtt.as_micros() as u64);
+                rtt_delta_max_us = Some(rtt_delta_max_us.map_or(delta, |m| m.max(delta)));
+            }
+        }
+        if let Some(loss) = session.last_loss {
+            let bps = loss_to_bps(loss);
+            loss_max_bps = Some(loss_max_bps.map_or(bps, |m| m.max(bps)));
+        }
+        if tiwi_daemon::relay::metrics::is_viewer_congested(
+            session.last_rtt,
+            session.min_rtt,
+            session.last_loss,
+        ) {
+            viewers_congested += 1;
+        }
+    }
+    rtt_scratch.sort_unstable();
+    let rtt_p50_us = percentile(rtt_scratch, 0.50);
+
+    let (healthy_rtt_us, healthy_min_rtt_us, healthy_loss_bps) = relay_sessions
+        .get("healthy")
+        .map_or((None, None, None), |s| {
+            (
+                s.last_rtt.map(|d| d.as_micros() as u64),
+                s.min_rtt.map(|d| d.as_micros() as u64),
+                s.last_loss.map(loss_to_bps),
+            )
+        });
+    let (
+        healthy_frames_decodable_total,
+        healthy_frames_expected_total,
+        healthy_audio_rx_total,
+        healthy_max_freeze_ms,
+        healthy_e2e_last_ms,
+        healthy_jitter_buf_len,
+    ) = if let Some(h) = viewers.get("healthy") {
+        (
+            h.telemetry.frames_decodable,
+            h.telemetry.frames_expected,
+            h.telemetry.audio_pkts_rx,
+            h.telemetry.max_freeze_ms,
+            h.telemetry.e2e_latency_ms.last().copied(),
+            Some(h.ready_frames.len() as u32),
+        )
+    } else if let Some(h) = run.healthy_retired {
+        (
+            h.frames_decodable,
+            h.frames_expected,
+            h.audio_rx,
+            h.max_freeze_ms,
+            None,
+            None,
+        )
+    } else {
+        (0, 0, 0, 0, None, None)
+    };
+
+    let mut all_frames_decodable_total = run.retired_frames_decodable;
+    let mut all_frames_expected_total = run.retired_frames_expected;
+    let mut all_audio_rx_total = run.retired_audio_rx;
+    let mut all_e2e_max_ms: Option<u64> = None;
+    for v in viewers.values() {
+        all_frames_decodable_total += v.telemetry.frames_decodable;
+        all_frames_expected_total += v.telemetry.frames_expected;
+        all_audio_rx_total += v.telemetry.audio_pkts_rx;
+        if let Some(&last_e2e) = v.telemetry.e2e_latency_ms.last() {
+            all_e2e_max_ms = Some(all_e2e_max_ms.map_or(last_e2e, |m| m.max(last_e2e)));
+        }
+    }
+
+    SampleRow {
+        seed,
+        elapsed_ms,
+        in_bytes_total: run.in_bytes_total,
+        in_pkts_total: run.in_pkts_total,
+        in_frames_total: run.in_frames_total,
+        in_keyframes_total: run.in_keyframes_total,
+        out_bytes_total: net.host_tx_bytes_total,
+        out_pkts_total: net.host_tx_pkts_total,
+        udp_drops_total: run.relay_udp_drops + pend_udp_d,
+        pacer_drops_total: run.relay_pacer_drops + pend_pacer_d,
+        send_errors_total: run.relay_send_errors + pend_send_e,
+        pli_total: run.relay_plis,
+        offers_rejected_total: run.offers_rejected_total,
+        pacer_queued_bytes: ps.queued_bytes as u64,
+        pacer_queue_len: ps.queue_len as u32,
+        pacer_priority_len: ps.priority_len as u32,
+        pacer_rate_bps: ps.rate_bps,
+        pacer_max_queue: ps.max_queue as u32,
+        pacer_congested: ps.congested,
+        host_uplink_cap_bps: net.host_uplink.cfg.rate.cap_bps(),
+        host_uplink_queue_ms: net.host_uplink.queue_delay_ms(now),
+        host_uplink_drops_total: net.host_uplink.drops.total(),
+        host_uplink_mtu_drops_total: net.host_uplink.drops.mtu,
+        host_blackout: net.host_uplink.cfg.blackout,
+        host_wouldblock_prob: net.host_would_block_prob,
+        viewers_total: relay_sessions.len() as u32,
+        viewers_connected,
+        viewers_congested,
+        relay_congested,
+        rtt_p50_us,
+        rtt_max_us,
+        rtt_delta_max_us,
+        loss_max_bps,
+        healthy_rtt_us,
+        healthy_min_rtt_us,
+        healthy_loss_bps,
+        healthy_frames_decodable_total,
+        healthy_frames_expected_total,
+        healthy_audio_rx_total,
+        healthy_max_freeze_ms,
+        healthy_e2e_last_ms,
+        healthy_jitter_buf_len,
+        all_frames_decodable_total,
+        all_frames_expected_total,
+        all_audio_rx_total,
+        all_e2e_max_ms,
+    }
+}
+
+fn count_unreaped_dead_handshakes(
+    viewers: &BTreeMap<String, Viewer>,
+    relay_sessions: &BTreeMap<String, ViewerSession>,
+    at: Instant,
+) -> usize {
+    viewers
+        .iter()
+        .filter(|(id, v)| {
+            !v.expect_connect
+                && v.telemetry
+                    .joined_at
+                    .is_some_and(|j| j + Duration::from_secs(22) <= at)
+                && relay_sessions.contains_key(*id)
+        })
+        .count()
+}
+
+fn check_cleanup(
+    relay_sessions: &BTreeMap<String, ViewerSession>,
+    addr_to_viewer: &HashMap<SocketAddr, String>,
+    counters: &ShardCounters,
+    pacer: &ShardPacer,
+) -> bool {
+    let connected = relay_sessions.values().filter(|s| s.connected).count();
+    let pacer_idle_ok = if relay_sessions.is_empty() {
+        let ps = pacer.snapshot_stats();
+        ps.queued_bytes == 0 && ps.queue_len == 0 && ps.priority_len == 0
+    } else {
+        true
+    };
+    relay_sessions.len() == counters.viewers.load(AtomicOrdering::Relaxed)
+        && connected == counters.connected_viewers.load(AtomicOrdering::Relaxed)
+        && addr_to_viewer.len() <= relay_sessions.len()
+        && addr_to_viewer
+            .values()
+            .all(|vid| relay_sessions.contains_key(vid))
+        && pacer_idle_ok
+}
+
 fn viewer_survived(v: &Viewer, relay_sessions: &BTreeMap<String, ViewerSession>) -> bool {
-    v.connected
+    v.is_connected()
         && v.rtc.is_alive()
         && relay_sessions
             .get(&v.id)
@@ -2231,15 +2925,13 @@ fn viewer_survived(v: &Viewer, relay_sessions: &BTreeMap<String, ViewerSession>)
 
 fn collect_relay_drops(
     counters: &ShardCounters,
-    udp_drops: &mut u64,
-    pacer_drops: &mut u64,
-    send_errors: &mut u64,
+    run: &mut RunCounters,
 ) -> (u64, u64, usize, usize) {
     let (out_bytes, _, drops, _, _, _, connected, congested_viewers) = counters.take_interval();
     let (pacer_d, send_e, _) = counters.take_drop_breakdown();
-    *udp_drops += drops;
-    *pacer_drops += pacer_d;
-    *send_errors += send_e;
+    run.relay_udp_drops += drops;
+    run.relay_pacer_drops += pacer_d;
+    run.relay_send_errors += send_e;
     (out_bytes, drops, connected, congested_viewers)
 }
 

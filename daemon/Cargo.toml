@@ -11,11 +11,6 @@ name = "tiwi"
 path = "src/main.rs"
 required-features = ["cli"]
 
-[[bin]]
-name = "dst"
-path = "src/dst/main.rs"
-required-features = ["dst"]
-
 [features]
 default = ["cli", "whip"]
 cli = [
@@ -62,11 +57,3 @@ str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 strip = true
 lto = "fat"
 codegen-units = 1
-
-[profile.dst]
-inherits = "release"
-opt-level = 3
-lto = "thin"
-codegen-units = 16
-strip = false
-debug-assertions = true

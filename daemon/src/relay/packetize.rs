@@ -34,7 +34,8 @@ pub struct EncodedFrame {
     pub data: Vec<u8>,
 }
 
-pub(crate) struct FramePacketizer {
+#[doc(hidden)]
+pub struct FramePacketizer {
     codec: VideoCodec,
     h264_sps: Option<Vec<u8>>,
     h264_pps: Option<Vec<u8>>,

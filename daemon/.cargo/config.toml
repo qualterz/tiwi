@@ -1,2 +1,0 @@
-[alias]
-dst = "run --profile dst --features dst --bin dst --"

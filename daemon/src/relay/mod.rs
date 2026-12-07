@@ -1,5 +1,6 @@
 pub mod metrics;
-pub(crate) mod net;
+#[doc(hidden)]
+pub mod net;
 pub mod packetize;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -106,7 +107,8 @@ struct IngestSession {
     metrics_rollup: MetricsRollup,
 }
 
-pub(crate) trait UdpTransport {
+#[doc(hidden)]
+pub trait UdpTransport {
     fn send_to(&self, buf: &[u8], addr: SocketAddr) -> std::io::Result<usize>;
     fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;
 }
@@ -123,13 +125,14 @@ impl UdpTransport for std::net::UdpSocket {
     }
 }
 
-pub(crate) struct ViewerSession {
+#[doc(hidden)]
+pub struct ViewerSession {
     pub(crate) id: String,
-    pub(crate) rtc: Rtc,
+    pub rtc: Rtc,
     pub(crate) next_timeout: Instant,
     pub(crate) created_at: Instant,
-    pub(crate) connected: bool,
-    pub(crate) remote_addr: Option<SocketAddr>,
+    pub connected: bool,
+    pub remote_addr: Option<SocketAddr>,
     pub(crate) video_mid: Option<Mid>,
     pub(crate) audio_mid: Option<Mid>,
     pub(crate) video_pt: Option<Pt>,
@@ -137,14 +140,14 @@ pub(crate) struct ViewerSession {
     pub(crate) video_seq: u64,
     pub(crate) audio_seq: u64,
     pub(crate) rtx_configured: bool,
-    pub(crate) last_rtt: Option<Duration>,
-    pub(crate) min_rtt: Option<Duration>,
-    pub(crate) last_loss: Option<f32>,
+    pub last_rtt: Option<Duration>,
+    pub min_rtt: Option<Duration>,
+    pub last_loss: Option<f32>,
     pub(crate) rtx_enabled: bool,
     /// Symmetric NAT rebind latch: `(original_str0m_dest, current_nat_source)` once connected.
     latched_addr: Option<(SocketAddr, SocketAddr)>,
-    pub(crate) media_paused: bool,
-    pub(crate) awaiting_keyframe: bool,
+    pub media_paused: bool,
+    pub awaiting_keyframe: bool,
     pub(crate) chat_channel: Option<ChannelId>,
     pub(crate) player_channel: Option<ChannelId>,
     pub(crate) player_stats_sent: bool,
@@ -167,11 +170,23 @@ fn is_control_packet(payload: &[u8]) -> bool {
     }
 }
 
+#[cfg(feature = "dst")]
+#[doc(hidden)]
+pub struct PacerStats {
+    pub queued_bytes: usize,
+    pub queue_len: usize,
+    pub priority_len: usize,
+    pub rate_bps: f64,
+    pub max_queue: usize,
+    pub congested: bool,
+}
+
 /// Shard-level leaky-bucket UDP pacer shared across all viewers on a shard.
 /// Because `fanout_rtp_shard` enqueues one packet across all viewers before moving to the next
 /// packet, a single shard queue naturally interleaves viewers and bounds the aggregate burst
 /// (preventing lockstep overflows of ISP token-bucket policers).
-pub(crate) struct ShardPacer {
+#[doc(hidden)]
+pub struct ShardPacer {
     priority_queue: VecDeque<(SocketAddr, Vec<u8>)>,
     queue: VecDeque<(SocketAddr, Vec<u8>)>,
     queued_bytes: usize,
@@ -188,7 +203,7 @@ pub(crate) struct ShardPacer {
 }
 
 impl ShardPacer {
-    pub(crate) fn new(now: Instant) -> Self {
+    pub fn new(now: Instant) -> Self {
         Self {
             priority_queue: VecDeque::new(),
             queue: VecDeque::new(),
@@ -246,7 +261,7 @@ impl ShardPacer {
         }
     }
 
-    pub(crate) fn drop_dest(&mut self, dest: SocketAddr) {
+    pub fn drop_dest(&mut self, dest: SocketAddr) {
         let mut removed = 0usize;
         self.priority_queue.retain(|(d, data)| {
             if *d == dest {
@@ -267,8 +282,20 @@ impl ShardPacer {
         self.queued_bytes = self.queued_bytes.saturating_sub(removed);
     }
 
-    pub(crate) fn set_congested(&mut self, congested: bool) {
+    pub fn set_congested(&mut self, congested: bool) {
         self.congested = congested;
+    }
+
+    #[cfg(feature = "dst")]
+    pub fn snapshot_stats(&self) -> PacerStats {
+        PacerStats {
+            queued_bytes: self.queued_bytes,
+            queue_len: self.queue.len(),
+            priority_len: self.priority_queue.len(),
+            rate_bps: self.rate_bps,
+            max_queue: self.max_queue,
+            congested: self.congested,
+        }
     }
 
     fn queue_delay_secs(&self) -> f64 {
@@ -481,13 +508,14 @@ impl ShardPacer {
     }
 }
 
-pub(crate) struct SharedRtp {
+#[doc(hidden)]
+pub struct SharedRtp {
     pub(crate) is_video: bool,
     pub(crate) is_keyframe_start: bool,
-    pub(crate) timestamp: u32,
+    pub timestamp: u32,
     pub(crate) wall_time: Instant,
     pub(crate) marker: bool,
-    pub(crate) payload: Arc<[u8]>,
+    pub payload: Arc<[u8]>,
 }
 
 enum ShardMsg {
@@ -2118,7 +2146,8 @@ impl EgressShard {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn tick_and_reap_viewers<S: UdpTransport>(
+#[doc(hidden)]
+pub fn tick_and_reap_viewers<S: UdpTransport>(
     now: Instant,
     viewers: &mut BTreeMap<String, ViewerSession>,
     addr_to_viewer: &mut HashMap<SocketAddr, String>,
@@ -2203,7 +2232,8 @@ fn remove_addr_mapping(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn drain_shard_udp<S: UdpTransport>(
+#[doc(hidden)]
+pub fn drain_shard_udp<S: UdpTransport>(
     now: Instant,
     socket: &S,
     udp_buf: &mut [u8],
@@ -2306,7 +2336,8 @@ pub(crate) fn drain_shard_udp<S: UdpTransport>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_viewer_session<S: UdpTransport>(
+#[doc(hidden)]
+pub fn build_viewer_session<S: UdpTransport>(
     now: Instant,
     viewer_id: String,
     sdp: String,
@@ -2432,7 +2463,8 @@ pub(crate) fn build_viewer_session<S: UdpTransport>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fanout_rtp_shard<S: UdpTransport>(
+#[doc(hidden)]
+pub fn fanout_rtp_shard<S: UdpTransport>(
     now: Instant,
     pkt: &SharedRtp,
     viewers: &mut BTreeMap<String, ViewerSession>,
@@ -2693,11 +2725,8 @@ fn send_viewer_channel<S: UdpTransport>(
     let _ = drain_viewer(now, v, pacer, true, socket, is_dual_stack, counters);
 }
 
-pub(crate) fn close_viewer<S: UdpTransport>(
-    v: &mut ViewerSession,
-    socket: &S,
-    is_dual_stack: bool,
-) {
+#[doc(hidden)]
+pub fn close_viewer<S: UdpTransport>(v: &mut ViewerSession, socket: &S, is_dual_stack: bool) {
     let _ = v.rtc.close();
     while let Ok(output) = v.rtc.poll_output() {
         match output {
@@ -2710,7 +2739,8 @@ pub(crate) fn close_viewer<S: UdpTransport>(
     }
 }
 
-pub(crate) fn compute_shard_deadline(
+#[doc(hidden)]
+pub fn compute_shard_deadline(
     now: Instant,
     viewers: &BTreeMap<String, ViewerSession>,
     pacer: &ShardPacer,
@@ -2728,7 +2758,8 @@ pub(crate) fn compute_shard_deadline(
     earliest
 }
 
-pub(crate) fn sync_shard_stats(
+#[doc(hidden)]
+pub fn sync_shard_stats(
     viewers: &BTreeMap<String, ViewerSession>,
     pacer: &mut ShardPacer,
     counters: &ShardCounters,

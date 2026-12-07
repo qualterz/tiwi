@@ -365,6 +365,15 @@ impl ShardCounters {
         self.send_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(feature = "dst")]
+    pub fn peek_drops(&self) -> (u64, u64, u64) {
+        (
+            self.udp_drops.load(Ordering::Relaxed),
+            self.pacer_drops.load(Ordering::Relaxed),
+            self.send_errors.load(Ordering::Relaxed),
+        )
+    }
+
     #[inline]
     pub fn record_chan_drop(&self) {
         self.udp_drops.fetch_add(1, Ordering::Relaxed);

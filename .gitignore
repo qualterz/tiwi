@@ -6,6 +6,7 @@ out
 dist
 *.tgz
 /daemon/target
+/dst/target
 /obs/rust/target
 /obs/.deps
 /obs/build
