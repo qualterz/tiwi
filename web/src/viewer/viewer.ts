@@ -154,6 +154,7 @@ export function startViewer(
   let destroyed = false;
   let state: ViewerState | null = null;
   let mediaPaused = false;
+  let playAttempt = 0;
   let gen = 0;
   let activePc: RTCPeerConnection | null = null;
   let activeChatDc: RTCDataChannel | null = null;
@@ -283,6 +284,7 @@ export function startViewer(
   };
 
   const closePc = () => {
+    playAttempt++;
     if (activePlayerDc) {
       const dc = activePlayerDc;
       activePlayerDc = null;
@@ -333,36 +335,47 @@ export function startViewer(
   };
 
   const playVideo = async () => {
+    const attempt = ++playAttempt;
     try {
       await videoEl.play();
     } catch (err: unknown) {
-      if (err instanceof DOMException && err.name === "AbortError") return;
-      if (err instanceof DOMException && err.name === "NotAllowedError") {
-        if (!videoEl.muted) {
-          videoEl.muted = true;
-          try {
-            await videoEl.play();
-            return;
-          } catch (retryErr: unknown) {
-            if (
-              retryErr instanceof DOMException &&
-              retryErr.name === "AbortError"
-            ) {
-              return;
-            }
-            err = retryErr;
-          }
+      if (attempt !== playAttempt || destroyed) return;
+      if (
+        err instanceof DOMException &&
+        err.name === "NotAllowedError" &&
+        !videoEl.muted
+      ) {
+        videoEl.muted = true;
+        try {
+          await videoEl.play();
+          return;
+        } catch (retryErr: unknown) {
+          if (attempt !== playAttempt || destroyed) return;
+          err = retryErr;
         }
-        console.warn("[Video] Autoplay blocked:", err);
-        if (!mediaPaused) pause();
-        return;
       }
       console.warn("[Video] Play failed:", err);
+      if (videoEl.paused && !mediaPaused) pause();
     }
+  };
+
+  const tryPlay = () => {
+    if (
+      mediaPaused ||
+      state === "buffering" ||
+      document.hidden ||
+      !videoEl.paused ||
+      !videoEl.srcObject ||
+      activePc?.connectionState !== "connected"
+    ) {
+      return;
+    }
+    void playVideo();
   };
 
   const pause = () => {
     if (destroyed || state === "invalid" || mediaPaused) return;
+    playAttempt++;
     setMediaPaused(true);
     videoEl.pause();
     sendMediaPaused(true);
@@ -374,8 +387,8 @@ export function startViewer(
   const play = () => {
     if (destroyed || state === "invalid") return;
     const wasPaused = mediaPaused;
-    setMediaPaused(false);
     if (isStandby(state)) {
+      setMediaPaused(false);
       void connect("play");
       return;
     }
@@ -386,8 +399,9 @@ export function startViewer(
         transition("buffering", "resume");
       }
     }
+    setMediaPaused(false);
     if ((wasPaused || connected) && videoEl.paused && videoEl.srcObject) {
-      playVideo();
+      void playVideo();
     }
   };
 
@@ -433,9 +447,7 @@ export function startViewer(
       mediaStream.addTrack(e.track);
       if (videoEl.srcObject !== mediaStream) {
         videoEl.srcObject = mediaStream;
-        if (!mediaPaused) {
-          playVideo();
-        }
+        tryPlay();
       }
     };
 
@@ -761,9 +773,7 @@ export function startViewer(
         if (state !== "live" && state !== "buffering") {
           transition("live");
         }
-        if (!mediaPaused && videoEl.paused && videoEl.srcObject) {
-          playVideo();
-        }
+        tryPlay();
         if (!statsTimer) scheduleStats();
       } else if (s === "disconnected") {
         clearTimeout(phaseTimer);
@@ -796,6 +806,9 @@ export function startViewer(
           activePlayerDc = null;
           streamStartedAtMs = null;
           callbacks?.onStats?.(null);
+          if (state === "buffering") {
+            transition("live", "channel-closed");
+          }
         }
       };
       playerDc.onmessage = (ev) => {
@@ -808,6 +821,7 @@ export function startViewer(
           };
           if (pkt.resumed && state === "buffering" && !mediaPaused) {
             transition("live");
+            tryPlay();
           }
           if (typeof pkt.viewers === "number") {
             if (
@@ -1098,12 +1112,19 @@ export function startViewer(
     }
   };
 
+  const onVisibilityChange = () => {
+    if (!document.hidden) {
+      tryPlay();
+    }
+  };
+
   videoEl.addEventListener("pause", onPause);
   videoEl.addEventListener("play", onPlay);
   window.addEventListener("online", onOnline);
   window.addEventListener("offline", onOffline);
   window.addEventListener("pagehide", onPageHide);
   window.addEventListener("pageshow", onPageShow);
+  document.addEventListener("visibilitychange", onVisibilityChange);
 
   const initGen = gen;
   void (async () => {
@@ -1185,6 +1206,7 @@ export function startViewer(
       window.removeEventListener("offline", onOffline);
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("pageshow", onPageShow);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     },
   };
 }

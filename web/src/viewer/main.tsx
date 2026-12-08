@@ -178,11 +178,13 @@ export default function App() {
   const [fullscreen, setFullscreen] = createSignal(false);
   const [videoAr, setVideoAr] = createSignal(16 / 9);
   const [ambientActive, setAmbientActive] = createSignal(false);
+  const [freezeActive, setFreezeActive] = createSignal(false);
   const [idle, setIdle] = createSignal(false);
   const [touchControls, setTouchControls] = createSignal(false);
   const [keyboardOpen, setKeyboardOpen] = createSignal(false);
   let containerRef!: HTMLDivElement;
   let videoRef!: HTMLVideoElement;
+  let freezeRef!: HTMLCanvasElement;
   let ambientRef!: HTMLCanvasElement;
   let viewer: ViewerController | undefined;
   let clickTimer: ReturnType<typeof setTimeout> | undefined;
@@ -441,6 +443,70 @@ export default function App() {
     });
   });
 
+  createEffect(() => {
+    const state = viewerState();
+    const isPaused = paused();
+
+    if (state !== "live" && state !== "buffering") {
+      setFreezeActive(false);
+      return;
+    }
+
+    if (isPaused) {
+      if (
+        !freezeActive() &&
+        videoRef.readyState >= 2 &&
+        videoRef.videoWidth > 0 &&
+        videoRef.videoHeight > 0
+      ) {
+        const ctx = freezeRef?.getContext("2d", { alpha: false });
+        if (ctx) {
+          if (freezeRef.width !== videoRef.videoWidth) {
+            freezeRef.width = videoRef.videoWidth;
+          }
+          if (freezeRef.height !== videoRef.videoHeight) {
+            freezeRef.height = videoRef.videoHeight;
+          }
+          ctx.drawImage(videoRef, 0, 0, freezeRef.width, freezeRef.height);
+          setFreezeActive(true);
+        }
+      }
+      return;
+    }
+
+    if (state === "live" && freezeActive()) {
+      let done = false;
+      let frameId: number | undefined;
+      let rafId: number | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cancelPending = () => {
+        clearTimeout(timer);
+        if (frameId !== undefined && "cancelVideoFrameCallback" in videoRef) {
+          videoRef.cancelVideoFrameCallback(frameId);
+        }
+        if (rafId !== undefined) {
+          cancelAnimationFrame(rafId);
+        }
+      };
+      const clearFreeze = () => {
+        if (done) return;
+        done = true;
+        cancelPending();
+        setFreezeActive(false);
+      };
+      if ("requestVideoFrameCallback" in videoRef) {
+        frameId = videoRef.requestVideoFrameCallback(clearFreeze);
+      } else {
+        rafId = requestAnimationFrame(clearFreeze);
+      }
+      timer = setTimeout(clearFreeze, 250);
+      onCleanup(() => {
+        done = true;
+        cancelPending();
+      });
+    }
+  });
+
   let hasAmbientFrame = false;
   createEffect(() => {
     const state = viewerState();
@@ -551,6 +617,13 @@ export default function App() {
             }}
             class={`h-full w-full object-contain ${
               controlsHidden() ? "cursor-none" : "cursor-pointer"
+            }`}
+          />
+          <canvas
+            ref={freezeRef}
+            aria-hidden="true"
+            class={`pointer-events-none absolute inset-0 h-full w-full object-contain ${
+              freezeActive() ? "" : "hidden"
             }`}
           />
 
