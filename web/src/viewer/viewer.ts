@@ -98,6 +98,7 @@ export type StreamStats = {
 };
 
 export type ViewerCallbacks = {
+  onAutoMuted?: () => void;
   onOpen?: (open: boolean) => void;
   onHistory?: (messages: ChatMessage[]) => void;
   onMessage?: (msg: ChatMessage) => void;
@@ -348,9 +349,13 @@ export function startViewer(
         videoEl.muted = true;
         try {
           await videoEl.play();
+          if (attempt === playAttempt && !destroyed) {
+            callbacks?.onAutoMuted?.();
+          }
           return;
         } catch (retryErr: unknown) {
           if (attempt !== playAttempt || destroyed) return;
+          videoEl.muted = false;
           err = retryErr;
         }
       }

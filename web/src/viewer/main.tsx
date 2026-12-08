@@ -85,12 +85,14 @@ function loadSavedVolume(): number {
   return DEFAULT_VOLUME;
 }
 
-function loadSavedMuted(): boolean {
+function loadSavedMuted(): { muted: boolean; implicit: boolean } {
+  let raw: string | null = null;
   try {
-    return localStorage.getItem(MUTED_STORAGE_KEY) === "1";
-  } catch {
-    return false;
-  }
+    raw = localStorage.getItem(MUTED_STORAGE_KEY);
+  } catch {}
+  return raw === null
+    ? { muted: true, implicit: true }
+    : { muted: raw === "1", implicit: false };
 }
 
 function saveAudioPrefs(volume: number, muted: boolean) {
@@ -139,6 +141,7 @@ export default function App() {
   });
   let chatErrorSeq = 0;
   let wasLoading = false;
+  let shownInitialTouchControls = false;
 
   createEffect(() => {
     const isLivePlaying = viewerState() === "live" && !paused() && !loading();
@@ -150,6 +153,11 @@ export default function App() {
     } else if (isLivePlaying && wasLoading) {
       wasLoading = false;
       resetIdleTimer();
+      if (!HAS_FINE_POINTER && !shownInitialTouchControls) {
+        shownInitialTouchControls = true;
+        setTouchControls(true);
+        scheduleTouchHide();
+      }
     }
   });
 
@@ -172,8 +180,10 @@ export default function App() {
     if (current) setLastStatus(current);
   });
   const initialVolume = loadSavedVolume();
-  const initialMuted = loadSavedMuted() || initialVolume === 0;
+  const savedMute = loadSavedMuted();
+  const initialMuted = savedMute.muted || initialVolume === 0;
   const [muted, setMuted] = createSignal(initialMuted);
+  let autoMuted = savedMute.implicit && initialVolume > 0;
   const [volume, setVolume] = createSignal(initialVolume);
   const [fullscreen, setFullscreen] = createSignal(false);
   const [videoAr, setVideoAr] = createSignal(16 / 9);
@@ -242,30 +252,38 @@ export default function App() {
 
   const togglePlay = () => {
     if (paused()) {
+      if (autoMuted && muted()) {
+        toggleMute();
+      }
       viewer?.play();
     } else {
       viewer?.pause();
     }
   };
 
+  const applyAudio = (vol: number, nextMuted: boolean) => {
+    const wasPlaying = !videoRef.paused;
+    videoRef.volume = vol;
+    videoRef.muted = nextMuted;
+    if (!videoRef.muted && wasPlaying && videoRef.paused) {
+      void videoRef.play().catch(() => {});
+    }
+    setVolume(videoRef.volume);
+    setMuted(videoRef.muted);
+    autoMuted = false;
+    saveAudioPrefs(videoRef.volume, videoRef.muted);
+  };
+
   const toggleMute = () => {
     const nextMuted = !videoRef.muted;
-    if (!nextMuted && videoRef.volume === 0) {
-      videoRef.volume = DEFAULT_VOLUME;
-      setVolume(DEFAULT_VOLUME);
-    }
-    videoRef.muted = nextMuted;
-    setMuted(nextMuted);
-    saveAudioPrefs(videoRef.volume, nextMuted);
+    const nextVol =
+      !nextMuted && videoRef.volume === 0 ? DEFAULT_VOLUME : videoRef.volume;
+    applyAudio(nextVol, nextMuted);
   };
 
   const applyVolume = (val: number) => {
     const clamped = Math.round(Math.min(1, Math.max(0, val)) * 100) / 100;
-    videoRef.volume = clamped;
-    videoRef.muted = clamped === 0;
-    setVolume(clamped);
-    setMuted(videoRef.muted);
-    saveAudioPrefs(clamped, videoRef.muted);
+    applyAudio(clamped, clamped === 0);
   };
 
   const onVolumeInput = (
@@ -297,6 +315,9 @@ export default function App() {
     videoRef.volume = initialVolume;
     videoRef.muted = initialMuted;
     viewer = startViewer(videoRef, setViewerState, setPaused, {
+      onAutoMuted: () => {
+        autoMuted = true;
+      },
       onOpen: (open) => {
         setChatConnected(open);
         if (!open) {
@@ -614,6 +635,7 @@ export default function App() {
             onVolumeChange={() => {
               setMuted(videoRef.muted);
               setVolume(videoRef.volume);
+              if (!videoRef.muted) autoMuted = false;
             }}
             class={`h-full w-full object-contain ${
               controlsHidden() ? "cursor-none" : "cursor-pointer"
