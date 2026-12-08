@@ -266,7 +266,8 @@ impl ShardPool {
         let msg = ShardMsg::AddViewer {
             viewer_id: offer.viewer_id,
             sdp: offer.sdp,
-            paused: offer.paused,
+            video: offer.video,
+            audio: offer.audio,
             video_spec,
             reply: offer.reply,
         };

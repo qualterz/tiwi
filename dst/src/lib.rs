@@ -1046,12 +1046,53 @@ impl SourceState {
 // 3. Real str0m Viewer + Jitter Buffer & GOP Decodability Tracker
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MediaState {
+    video: bool,
+    audio: bool,
+}
+
+impl MediaState {
+    const PLAYING: Self = Self {
+        video: true,
+        audio: true,
+    };
+    const AUDIO_ONLY: Self = Self {
+        video: false,
+        audio: true,
+    };
+    const VIDEO_ONLY: Self = Self {
+        video: true,
+        audio: false,
+    };
+    const PAUSED: Self = Self {
+        video: false,
+        audio: false,
+    };
+    const ALL: [Self; 4] = [
+        Self::PLAYING,
+        Self::AUDIO_ONLY,
+        Self::VIDEO_ONLY,
+        Self::PAUSED,
+    ];
+
+    fn label(self) -> &'static str {
+        match (self.video, self.audio) {
+            (true, true) => "v=1,a=1",
+            (false, true) => "v=0,a=1",
+            (true, false) => "v=1,a=0",
+            (false, false) => "v=0,a=0",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ViewerSpec {
     id: String,
     expect_connect: bool,
     join_at: Duration,
     leave_at: Option<Duration>,
+    initial_media: MediaState,
     downlink: Link,
     uplink: Link,
 }
@@ -1063,9 +1104,15 @@ impl ViewerSpec {
             expect_connect: true,
             join_at: Duration::ZERO,
             leave_at: None,
+            initial_media: MediaState::PLAYING,
             downlink: Link::new(),
             uplink: Link::new(),
         }
+    }
+
+    fn initial_media(mut self, media: MediaState) -> Self {
+        self.initial_media = media;
+        self
     }
 
     fn downlink(mut self, link: Link) -> Self {
@@ -1206,8 +1253,8 @@ struct Viewer {
     stall: ViewerStall,
     player_channel: ChannelId,
     player_channel_open: bool,
-    media_paused: bool,
-    pending_pause: Option<bool>,
+    media: MediaState,
+    pending_media: Option<MediaState>,
     video_mid: Option<Mid>,
     audio_mid: Option<Mid>,
     audio_pts: Vec<Pt>,
@@ -1226,6 +1273,7 @@ impl Viewer {
         now: Instant,
         id: String,
         expect_connect: bool,
+        initial_media: MediaState,
         local_addr: SocketAddr,
     ) -> (Self, String, SdpPendingOffer) {
         let mut rtc = RtcConfig::new()
@@ -1249,8 +1297,8 @@ impl Viewer {
             stall: ViewerStall::None,
             player_channel,
             player_channel_open: false,
-            media_paused: false,
-            pending_pause: None,
+            media: initial_media,
+            pending_media: None,
             video_mid: Some(video_mid),
             audio_mid: Some(audio_mid),
             audio_pts: Vec::new(),
@@ -1325,7 +1373,7 @@ impl Viewer {
         if self.is_connected()
             && self.rtc.is_alive()
             && self.stall == ViewerStall::None
-            && !self.media_paused
+            && self.media.video
             && (frozen || self.needs_keyframe)
             && let Some(mid) = self.video_mid
             && self
@@ -1442,8 +1490,8 @@ impl Viewer {
                 Ok(Output::Event(Event::ChannelOpen(cid, _))) => {
                     if cid == self.player_channel {
                         self.player_channel_open = true;
-                        if let Some(paused) = self.pending_pause.take() {
-                            self.send_pause(paused);
+                        if let Some(media) = self.pending_media.take() {
+                            self.send_media(media);
                         }
                     }
                 }
@@ -1528,27 +1576,24 @@ impl Viewer {
         }
     }
 
-    fn set_paused(&mut self, paused: bool) {
-        self.media_paused = paused;
-        if !paused {
+    fn set_media(&mut self, media: MediaState) {
+        let video_resumed = !self.media.video && media.video;
+        self.media = media;
+        if video_resumed {
             self.last_decoded_frame_at = None;
             self.needs_keyframe = false;
         }
         if self.player_channel_open {
-            self.send_pause(paused);
+            self.send_media(media);
         } else {
-            self.pending_pause = Some(paused);
+            self.pending_media = Some(media);
         }
     }
 
-    fn send_pause(&mut self, paused: bool) {
+    fn send_media(&mut self, media: MediaState) {
         if let Some(mut ch) = self.rtc.channel(self.player_channel) {
-            let msg: &[u8] = if paused {
-                br#"{"paused":true}"#
-            } else {
-                br#"{"paused":false}"#
-            };
-            let _ = ch.write(false, msg);
+            let msg = format!(r#"{{"video":{},"audio":{}}}"#, media.video, media.audio);
+            let _ = ch.write(false, msg.as_bytes());
         }
     }
 
@@ -1598,7 +1643,7 @@ enum Action {
     SetSourceBitrate(u32),
     RebindViewer { id: String, new_port: u16 },
     SetViewerStall { id: String, stall: ViewerStall },
-    SetViewerPaused { id: String, paused: bool },
+    SetViewerMedia { id: String, media: MediaState },
 }
 
 struct TimelineTick {
@@ -2111,20 +2156,20 @@ impl World {
                             format!("{id} stall = {detail}"),
                         );
                     }
-                    Scheduled::Action(Action::SetViewerPaused { id, paused }) => {
+                    Scheduled::Action(Action::SetViewerMedia { id, media }) => {
                         if let Some(v) = viewers.get_mut(&id) {
-                            v.set_paused(paused);
+                            v.set_media(media);
                         }
-                        let detail = if paused { "true" } else { "false" };
+                        let detail = media.label();
                         record_event(
                             &mut events,
                             &mut trace_buf,
                             seed,
                             t_ms,
-                            "viewer_pause",
+                            "viewer_media",
                             Some(&id),
                             detail,
-                            format!("{id} paused = {detail}"),
+                            format!("{id} media = {detail}"),
                         );
                     }
                     Scheduled::Spawn(spec) => {
@@ -2196,8 +2241,13 @@ impl World {
                             spec.downlink,
                             spec.uplink,
                         );
-                        let (mut v, offer_sdp, pending) =
-                            Viewer::new(now, spec.id.clone(), spec.expect_connect, addr);
+                        let (mut v, offer_sdp, pending) = Viewer::new(
+                            now,
+                            spec.id.clone(),
+                            spec.expect_connect,
+                            spec.initial_media,
+                            addr,
+                        );
                         let transport = HostTransport(&net);
                         match build_viewer_session(
                             now,
@@ -2210,7 +2260,12 @@ impl World {
                             &transport,
                             &counters,
                         ) {
-                            Ok((session, ans)) if v.accept_answer(pending, &ans).is_ok() => {
+                            Ok((mut session, ans)) if v.accept_answer(pending, &ans).is_ok() => {
+                                session.video_active = spec.initial_media.video;
+                                session.audio_active = spec.initial_media.audio;
+                                session.awaiting_keyframe = spec.initial_media.video;
+                                session.sync_audio_with_keyframe =
+                                    spec.initial_media.video && spec.initial_media.audio;
                                 let _ = v.rtc.handle_input(Input::Timeout(now));
                                 v.drain(now, &sent_frame_pkts, &net);
                                 counters.viewers.fetch_add(1, AtomicOrdering::Relaxed);
@@ -2350,8 +2405,7 @@ impl World {
                         for (vid, session) in &relay_sessions {
                             if session.connected
                                 && session.rtc.is_alive()
-                                && !session.media_paused
-                                && !session.awaiting_keyframe
+                                && session.forwards_audio()
                                 && let Some(v) = viewers.get_mut(vid)
                             {
                                 v.telemetry.audio_pkts_expected += rtp_buf.len() as u64;
@@ -2378,7 +2432,7 @@ impl World {
                         for (vid, session) in &relay_sessions {
                             if session.connected
                                 && session.rtc.is_alive()
-                                && !session.media_paused
+                                && session.video_active
                                 && (!session.awaiting_keyframe || frame.is_keyframe)
                                 && let Some(v) = viewers.get_mut(vid)
                             {
@@ -2480,7 +2534,7 @@ impl World {
                     .iter()
                     .filter(|(vid, s)| {
                         s.connected
-                            && !s.media_paused
+                            && s.video_active
                             && viewers
                                 .get(*vid)
                                 .is_some_and(|v| v.stall != ViewerStall::Frozen)
@@ -3064,5 +3118,101 @@ mod unit {
         assert!(pli_source.request_pli(t0 + Duration::from_millis(100)));
         assert!(!pli_source.request_pli(t0 + Duration::from_millis(500)));
         assert!(pli_source.request_pli(t0 + Duration::from_millis(1_100)));
+    }
+
+    #[test]
+    fn procedural_media_state_combinations_cover_all_joins_and_transitions() {
+        // Every viewer joins in one of the 4 {video, audio} states.
+        let mut world = World::new(Duration::from_secs(20), 42)
+            .source(Source::cbr(4_000, 30).pli_cooldown(Duration::from_millis(500)));
+        for (idx, media) in MediaState::ALL.into_iter().enumerate() {
+            world = world.add_viewer(
+                ViewerSpec::new(format!("v{idx}"))
+                    .join_at(Duration::from_millis(idx as u64 * 50))
+                    .initial_media(media)
+                    .downlink(Link::new().delay(10.0))
+                    .uplink(Link::new().delay(10.0)),
+            );
+        }
+
+        // Pre-open transition on a newly joined audio-only viewer before DataChannel opens.
+        world = world.at(
+            Duration::from_millis(70),
+            Action::SetViewerMedia {
+                id: "v1".into(),
+                media: MediaState::PLAYING,
+            },
+        );
+
+        // Procedurally step v0 through every ordered pair (from != to) across MediaState::ALL.
+        let mut t_ms = 1_500u64;
+        for &from in &MediaState::ALL {
+            world = world.at(
+                Duration::from_millis(t_ms),
+                Action::SetViewerMedia {
+                    id: "v0".into(),
+                    media: from,
+                },
+            );
+            t_ms += 600;
+            for &to in &MediaState::ALL {
+                if to == from {
+                    continue;
+                }
+                world = world
+                    .at(
+                        Duration::from_millis(t_ms),
+                        Action::SetViewerMedia {
+                            id: "v0".into(),
+                            media: to,
+                        },
+                    )
+                    .at(
+                        Duration::from_millis(t_ms + 300),
+                        Action::SetViewerMedia {
+                            id: "v0".into(),
+                            media: from,
+                        },
+                    );
+                t_ms += 600;
+            }
+        }
+
+        // Restore all viewers to full playback for the final recovery window.
+        for idx in 0..4 {
+            world = world.at(
+                Duration::from_millis(t_ms + 200),
+                Action::SetViewerMedia {
+                    id: format!("v{idx}"),
+                    media: MediaState::PLAYING,
+                },
+            );
+        }
+
+        let report = world
+            .run_checked(|live| {
+                if !live.cleanup_ok {
+                    return Err("cleanup_ok=false".to_string());
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|b| panic!("simulation aborted: {}", b.0));
+
+        assert!(report.cleanup_ok);
+        for idx in 0..4 {
+            let v = report.viewer(&format!("v{idx}"));
+            assert!(v.connected && v.survived, "v{idx} failed");
+            let recovery = v.window(Duration::from_secs(17), Duration::from_secs(20));
+            assert!(
+                recovery.decodable_frame_pct >= 80.0,
+                "v{idx} recovery decodable={:.1}%",
+                recovery.decodable_frame_pct
+            );
+            assert!(
+                v.audio_delivery_pct >= 80.0,
+                "v{idx} audio={:.1}%",
+                v.audio_delivery_pct
+            );
+        }
     }
 }

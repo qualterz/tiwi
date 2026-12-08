@@ -21,12 +21,18 @@ struct EncryptedOfferEnvelope {
     data: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 struct OfferPayload {
     ts: i64,
     sdp: String,
-    #[serde(default)]
-    paused: bool,
+    #[serde(default = "default_true")]
+    video: bool,
+    #[serde(default = "default_true")]
+    audio: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -286,7 +292,8 @@ fn handle_incoming_offer(
         .try_send(ViewerOffer {
             viewer_id: env.viewer_id.clone(),
             sdp: payload.sdp,
-            paused: payload.paused,
+            video: payload.video,
+            audio: payload.audio,
             reply: reply_tx,
         })
         .is_err()

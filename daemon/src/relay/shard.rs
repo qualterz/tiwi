@@ -53,12 +53,25 @@ pub struct ViewerSession {
     pub(crate) rtx_enabled: bool,
     /// Symmetric NAT rebind latch: `(original_str0m_dest, current_nat_source)` once connected.
     latched_addr: Option<(SocketAddr, SocketAddr)>,
-    pub media_paused: bool,
+    pub video_active: bool,
+    pub audio_active: bool,
     pub awaiting_keyframe: bool,
+    pub sync_audio_with_keyframe: bool,
+    pub(crate) pending_resume_notify: bool,
     pub(crate) chat_channel: Option<ChannelId>,
     pub(crate) player_channel: Option<ChannelId>,
     pub(crate) player_stats_sent: bool,
     pub(crate) chat_tx: Option<mpsc::Sender<ChatEvent>>,
+}
+
+impl ViewerSession {
+    #[doc(hidden)]
+    pub fn forwards_audio(&self) -> bool {
+        self.audio_active
+            && !(self.sync_audio_with_keyframe
+                && self.awaiting_keyframe
+                && self.video_mid.is_some())
+    }
 }
 
 pub(crate) enum ShardMsg {
@@ -66,7 +79,8 @@ pub(crate) enum ShardMsg {
     AddViewer {
         viewer_id: String,
         sdp: String,
-        paused: bool,
+        video: bool,
+        audio: bool,
         video_spec: Option<(Codec, FormatParams)>,
         reply: oneshot::Sender<Result<String, String>>,
     },
@@ -220,7 +234,8 @@ impl EgressShard {
             ShardMsg::AddViewer {
                 viewer_id,
                 sdp,
-                paused,
+                video,
+                audio,
                 video_spec,
                 reply,
             } => {
@@ -252,7 +267,10 @@ impl EgressShard {
                 );
                 match res {
                     Ok((mut viewer, answer_sdp)) => {
-                        viewer.media_paused = paused;
+                        viewer.video_active = video;
+                        viewer.audio_active = audio;
+                        viewer.awaiting_keyframe = video;
+                        viewer.sync_audio_with_keyframe = video && audio;
                         viewer.chat_tx = Some(self.chat_tx.clone());
                         if let Some(mut old) = self.viewers.insert(viewer_id.clone(), viewer) {
                             if let Some(addr) = old.remote_addr {
@@ -690,8 +708,11 @@ pub fn build_viewer_session<S: UdpTransport>(
         last_loss: None,
         rtx_enabled: bound.rtx_enabled,
         latched_addr: None,
-        media_paused: false,
+        video_active: true,
+        audio_active: true,
         awaiting_keyframe: true,
+        sync_audio_with_keyframe: false,
+        pending_resume_notify: false,
         chat_channel: None,
         player_channel: None,
         player_stats_sent: false,
@@ -731,19 +752,22 @@ pub fn fanout_rtp_shard<S: UdpTransport>(
     let mut stats_dirty = false;
 
     for v in viewers.values_mut() {
-        if !v.connected || !v.rtc.is_alive() || v.media_paused {
+        if !v.connected || !v.rtc.is_alive() {
             continue;
         }
-        if v.awaiting_keyframe && v.video_mid.is_some() {
-            if !pkt.is_video || !pkt.is_keyframe_start {
+        if pkt.is_video {
+            if !v.video_active {
                 continue;
             }
-            v.awaiting_keyframe = false;
-            if let Some(cid) = v.player_channel
-                && let Some(mut ch) = v.rtc.channel(cid)
-            {
-                let _ = ch.write(false, br#"{"resumed":true}"#);
+            if v.awaiting_keyframe && v.video_mid.is_some() {
+                if !pkt.is_keyframe_start {
+                    continue;
+                }
+                v.awaiting_keyframe = false;
+                v.sync_audio_with_keyframe = false;
             }
+        } else if !v.forwards_audio() {
+            continue;
         }
         let (mid_opt, pt_opt, seq_counter) = if pkt.is_video {
             (v.video_mid, v.video_pt, &mut v.video_seq)
@@ -775,13 +799,29 @@ pub fn fanout_rtp_shard<S: UdpTransport>(
             .nackable(nackable);
 
             stream_tx.write_rtp(write);
+            if pkt.is_video && pkt.marker && v.pending_resume_notify && !v.awaiting_keyframe {
+                v.pending_resume_notify = false;
+                if let Some(cid) = v.player_channel
+                    && let Some(mut ch) = v.rtc.channel(cid)
+                {
+                    let _ = ch.write(false, br#"{"resumed":true}"#);
+                }
+            }
             // Timestamp the queued RTP packet inside str0m's SendQueue so drain_viewer emits it
             // immediately, preserving per-packet viewer interleaving through ShardPacer.
             let _ = v.rtc.handle_input(Input::Timeout(now));
         }
 
         // Single-mutation invariant: drain immediately after write_rtp.
-        let (pli, dirty) = drain_viewer(now, v, pacer, false, socket, is_dual_stack, counters);
+        let (pli, dirty) = drain_viewer(
+            now,
+            v,
+            pacer,
+            !pkt.is_video,
+            socket,
+            is_dual_stack,
+            counters,
+        );
         want_pli |= pli;
         stats_dirty |= dirty;
     }
@@ -832,7 +872,7 @@ pub(crate) fn drain_viewer<S: UdpTransport>(
             Ok(Output::Event(ev)) => match ev {
                 Event::Connected => {
                     v.connected = true;
-                    if !v.media_paused {
+                    if v.video_active {
                         want_pli = true;
                         counters.force_pli.store(true, Ordering::Relaxed);
                     }
@@ -861,7 +901,7 @@ pub(crate) fn drain_viewer<S: UdpTransport>(
                     }
                 }
                 Event::KeyframeRequest(_) => {
-                    if !v.media_paused {
+                    if v.video_active {
                         want_pli = true;
                     }
                 }
@@ -892,14 +932,19 @@ pub(crate) fn drain_viewer<S: UdpTransport>(
                 }
                 Event::ChannelData(data) => {
                     if v.player_channel == Some(data.id) && !data.binary {
-                        if let Some(paused) = parse_player_control(&data.data)
-                            && v.media_paused != paused
+                        if let Some((video, audio)) = parse_player_control(&data.data)
+                            && (v.video_active != video || v.audio_active != audio)
                         {
-                            v.media_paused = paused;
+                            let video_resumed = !v.video_active && video;
+                            let audio_resumed = !v.audio_active && audio;
+                            v.video_active = video;
+                            v.audio_active = audio;
                             dirty = true;
-                            if !paused {
+                            if video_resumed {
                                 if v.video_mid.is_some() {
                                     v.awaiting_keyframe = true;
+                                    v.pending_resume_notify = true;
+                                    v.sync_audio_with_keyframe = audio_resumed;
                                     want_pli = true;
                                     counters.force_pli.store(true, Ordering::Relaxed);
                                 } else if let Some(cid) = v.player_channel
@@ -907,8 +952,12 @@ pub(crate) fn drain_viewer<S: UdpTransport>(
                                 {
                                     let _ = ch.write(false, br#"{"resumed":true}"#);
                                 }
+                            } else if !video {
+                                v.awaiting_keyframe = false;
+                                v.pending_resume_notify = false;
+                                v.sync_audio_with_keyframe = false;
                             }
-                            debug!(viewer = %v.id, paused, "Viewer media state updated");
+                            debug!(viewer = %v.id, video, audio, "Viewer media state updated");
                         }
                     } else if v.chat_channel == Some(data.id)
                         && !data.binary
@@ -1021,9 +1070,11 @@ pub fn sync_shard_stats(
     let live = || {
         viewers
             .values()
-            .filter(|v| v.connected && v.rtc.is_alive() && !v.media_paused)
+            .filter(|v| v.connected && v.rtc.is_alive() && (v.video_active || v.audio_active))
     };
     let active_media = live().count();
+    let active_video = live().filter(|v| v.video_active).count();
+    let ingest_bps = counters.ingest_bps.load(Ordering::Relaxed);
     let max_rtt = live().filter_map(|v| v.last_rtt).max();
     let max_rtt_delta = live()
         .filter_map(|v| Some(v.last_rtt?.saturating_sub(v.min_rtt?)))
@@ -1033,21 +1084,23 @@ pub fn sync_shard_stats(
         .filter(|v| is_viewer_congested(v.last_rtt, v.min_rtt, v.last_loss))
         .count();
     pacer.set_viewer_count(active_media);
-    pacer.seed_ingest_bps(counters.ingest_bps.load(Ordering::Relaxed));
+    pacer.seed_ingest_bps(ingest_bps);
+    pacer.set_video_viewer_count(active_video, ingest_bps);
     counters
         .connected_viewers
         .store(connected, Ordering::Relaxed);
     counters.set_peer_stats(max_rtt, max_rtt_delta, max_loss, congested);
 }
 
-fn parse_player_control(data: &[u8]) -> Option<bool> {
+fn parse_player_control(data: &[u8]) -> Option<(bool, bool)> {
     #[derive(serde::Deserialize)]
     struct PlayerControl {
-        paused: bool,
+        video: bool,
+        audio: bool,
     }
     serde_json::from_slice::<PlayerControl>(data)
         .ok()
-        .map(|m| m.paused)
+        .map(|m| (m.video, m.audio))
 }
 
 #[cfg(test)]
@@ -1674,5 +1727,122 @@ mod tests {
         measure_stream("500kbps-60fps", 8_000, 950, &mut viewers);
         // 4000 kbps @ 60fps: ~50 KB keyframe, ~7.5 KB P-frames
         measure_stream("4000kbps-60fps", 50_000, 7_500, &mut viewers);
+    }
+
+    #[test]
+    fn audio_continues_when_video_paused_and_during_keyframe_wait() {
+        let (sock, bound) = test_bound_and_socket();
+        let counters = ShardCounters::new();
+        let offer = sample_firefox_offer(
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+             c=IN IP4 0.0.0.0\r\n\
+             a=recvonly\r\n\
+             a=ice-ufrag:testufrag\r\n\
+             a=ice-pwd:testpassword123456789012\r\n\
+             a=mid:0\r\n\
+             a=rtcp-mux\r\n\
+             a=setup:actpass\r\n\
+             a=rtpmap:96 H264/90000\r\n",
+        );
+
+        let now = Instant::now();
+        let mut pacer = ShardPacer::new(now);
+        let (mut viewer, _) = build_viewer_session(
+            now,
+            "v-bg".to_string(),
+            offer,
+            None,
+            &bound,
+            None,
+            &mut pacer,
+            &sock,
+            &counters,
+        )
+        .unwrap();
+        viewer.connected = true;
+        viewer.video_mid = Some(Mid::from("0"));
+        viewer.audio_mid = Some(Mid::from("1"));
+        viewer.video_pt = Some(96.into());
+        viewer.audio_pt = Some(111.into());
+        viewer.video_active = false;
+        viewer.audio_active = true;
+        viewer.awaiting_keyframe = false;
+
+        let mut viewers = BTreeMap::new();
+        viewers.insert("v-bg".to_string(), viewer);
+        let (pli_tx, _) = mpsc::channel(4);
+
+        let send = |viewers: &mut BTreeMap<String, ViewerSession>,
+                    pacer: &mut ShardPacer,
+                    is_video: bool,
+                    is_keyframe_start: bool| {
+            let pkt = Arc::new(SharedRtp {
+                is_video,
+                is_keyframe_start,
+                timestamp: 1000,
+                wall_time: Instant::now(),
+                marker: true,
+                payload: Arc::from([0x80u8, 0x00, 0x00, 0x01]),
+            });
+            fanout_rtp_shard(
+                now, &pkt, viewers, pacer, false, &sock, false, &counters, &pli_tx,
+            );
+        };
+
+        // Audio forwards while video stays paused.
+        send(&mut viewers, &mut pacer, true, true);
+        send(&mut viewers, &mut pacer, false, false);
+        let v = viewers.get("v-bg").unwrap();
+        assert_eq!(v.video_seq, 1);
+        assert_eq!(v.audio_seq, 2);
+
+        // Resume video: audio continues while P-frames are skipped until keyframe start.
+        let v = viewers.get_mut("v-bg").unwrap();
+        v.video_active = true;
+        v.awaiting_keyframe = true;
+
+        send(&mut viewers, &mut pacer, true, false);
+        send(&mut viewers, &mut pacer, false, false);
+        let v = viewers.get("v-bg").unwrap();
+        assert_eq!(v.video_seq, 1);
+        assert_eq!(v.audio_seq, 3);
+        assert!(v.awaiting_keyframe);
+
+        send(&mut viewers, &mut pacer, true, true);
+        let v = viewers.get("v-bg").unwrap();
+        assert_eq!(v.video_seq, 2);
+        assert!(!v.awaiting_keyframe);
+
+        // Full pause -> unpause holds audio alongside video until keyframe start arrives.
+        let v = viewers.get_mut("v-bg").unwrap();
+        v.video_active = true;
+        v.audio_active = true;
+        v.awaiting_keyframe = true;
+        v.sync_audio_with_keyframe = true;
+        v.pending_resume_notify = true;
+
+        send(&mut viewers, &mut pacer, false, false);
+        send(&mut viewers, &mut pacer, true, false);
+        let v = viewers.get("v-bg").unwrap();
+        assert_eq!(v.video_seq, 2);
+        assert_eq!(v.audio_seq, 3);
+        assert!(v.awaiting_keyframe);
+        assert!(v.sync_audio_with_keyframe);
+        assert!(v.pending_resume_notify);
+
+        send(&mut viewers, &mut pacer, true, true);
+        send(&mut viewers, &mut pacer, false, false);
+        let v = viewers.get("v-bg").unwrap();
+        assert_eq!(v.video_seq, 3);
+        assert_eq!(v.audio_seq, 4);
+        assert!(!v.awaiting_keyframe);
+        assert!(!v.sync_audio_with_keyframe);
+        assert!(!v.pending_resume_notify);
+
+        assert_eq!(
+            parse_player_control(br#"{"video":false,"audio":true}"#),
+            Some((false, true))
+        );
+        assert_eq!(parse_player_control(br#"{"paused":false}"#), None);
     }
 }

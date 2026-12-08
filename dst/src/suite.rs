@@ -461,6 +461,11 @@ fn build_scenario(duration: Duration, seed: u64, cfg: &RunConfig) -> Scenario {
     } else {
         0.0
     };
+    let initial_bg_prob = if rng.gen_bool(0.65) {
+        rng.gen_range(0.15..=0.55)
+    } else {
+        0.0
+    };
     let schedule =
         sample_viewer_schedule(&mut rng, env, faults_end_ms, total_ms, drain_all_viewers);
     for (i, (join_ms, leave_ms)) in schedule.into_iter().enumerate() {
@@ -472,7 +477,13 @@ fn build_scenario(duration: Duration, seed: u64, cfg: &RunConfig) -> Scenario {
             constrained_prob,
             rtcp_loss_scale,
         );
+        let initial_media = if initial_bg_prob > 0.0 && rng.gen_bool(initial_bg_prob) {
+            sample_non_playing_media(&mut rng)
+        } else {
+            MediaState::PLAYING
+        };
         let mut spec = ViewerSpec::new(id.clone())
+            .initial_media(initial_media)
             .join_at(Duration::from_millis(join_ms))
             .downlink(downlink)
             .uplink(uplink);
@@ -924,47 +935,28 @@ fn build_scenario(duration: Duration, seed: u64, cfg: &RunConfig) -> Scenario {
         }
     }
 
-    // 5d. Background-tab media_paused / resume over real "player" data channel
-    if rng.gen_bool(0.45) {
-        let pause_mean_s = rng.gen_range(12.0..=50.0);
-        let mut pt_t = regime_start_ms as f64 + exp_ms(&mut rng, pause_mean_s);
-        while (pt_t as u64) + 2_000 < faults_end_ms {
-            let start_ms = pt_t as u64;
-            let dur_ms = if rng.gen_bool(0.25) {
-                rng.gen_range(250..=900)
-            } else {
-                sample_lognormal(&mut rng, 8_000.0, 0.55).clamp(3_000.0, 22_000.0) as u64
-            };
-            let end_ms = (start_ms + dur_ms).min(faults_end_ms - 500);
-            if let Some(target) = pick_active_viewer(
-                &mut rng,
-                &viewer_lifetimes,
-                start_ms.saturating_sub(1_500),
-                end_ms,
-                false,
-            ) {
-                world = world
-                    .at(
-                        Duration::from_millis(start_ms),
-                        Action::SetViewerPaused {
-                            id: target.to_string(),
-                            paused: true,
-                        },
-                    )
-                    .at(
-                        Duration::from_millis(end_ms),
-                        Action::SetViewerPaused {
-                            id: target.to_string(),
-                            paused: false,
-                        },
-                    );
-            }
-            pt_t = end_ms as f64 + exp_ms(&mut rng, pause_mean_s);
+    // 5d. Procedural combinations of {video, audio} pauses over real "player" data channel
+    world = schedule_procedural_pauses(
+        world,
+        &mut rng,
+        &viewer_lifetimes,
+        regime_start_ms,
+        faults_end_ms,
+    );
+
+    // 6. Clear all host faults and resume active viewers at `faults_end_secs`, then spawn `"recovery"`.
+    let clear_at = Duration::from_secs(faults_end_secs);
+    for (id, _, leave_ms) in &viewer_lifetimes {
+        if *leave_ms > faults_end_ms {
+            world = world.at(
+                clear_at,
+                Action::SetViewerMedia {
+                    id: id.clone(),
+                    media: MediaState::PLAYING,
+                },
+            );
         }
     }
-
-    // 6. Clear all host faults at `faults_end_secs` and spawn a fresh `"recovery"` viewer.
-    let clear_at = Duration::from_secs(faults_end_secs);
     world = world
         .at(clear_at, Action::SetSourceBitrate(bitrate_kbps))
         .at(clear_at, Action::SetHostWouldBlock(0.0))
@@ -986,6 +978,149 @@ fn build_scenario(duration: Duration, seed: u64, cfg: &RunConfig) -> Scenario {
         clean_window_end_secs,
         expect_pli,
     }
+}
+
+fn sample_non_playing_media(rng: &mut StdRng) -> MediaState {
+    let p: f64 = rng.gen_range(0.0..1.0);
+    if p < 0.55 {
+        MediaState::AUDIO_ONLY
+    } else if p < 0.85 {
+        MediaState::PAUSED
+    } else {
+        MediaState::VIDEO_ONLY
+    }
+}
+
+fn schedule_procedural_pauses(
+    mut world: World,
+    rng: &mut StdRng,
+    viewer_lifetimes: &[(String, u64, u64)],
+    regime_start_ms: u64,
+    faults_end_ms: u64,
+) -> World {
+    if !rng.gen_bool(0.75) {
+        return world;
+    }
+
+    // Pre-ChannelOpen startup transitions (exercises `pending_media` flush on ChannelOpen).
+    for (id, join_ms, leave_ms) in viewer_lifetimes {
+        if id != "healthy"
+            && *join_ms >= regime_start_ms
+            && *join_ms + 300 < (*leave_ms).min(faults_end_ms)
+            && rng.gen_bool(0.30)
+        {
+            world = world.at(
+                Duration::from_millis(*join_ms + rng.gen_range(10..=140)),
+                Action::SetViewerMedia {
+                    id: id.clone(),
+                    media: MediaState::ALL[rng.gen_range(0..MediaState::ALL.len())],
+                },
+            );
+        }
+    }
+
+    // Per-viewer procedural Markov walks over all 4 `(video, audio)` states & dwell scales.
+    for (id, join_ms, leave_ms) in viewer_lifetimes {
+        let win_end = (*leave_ms).min(faults_end_ms.saturating_sub(500));
+        let mut t = (*join_ms + 300).max(regime_start_ms);
+        if t + 1_200 >= win_end {
+            continue;
+        }
+        let walk_prob = if id == "healthy" { 0.35 } else { 0.55 };
+        if !rng.gen_bool(walk_prob) {
+            continue;
+        }
+        let episode_mean_s = rng.gen_range(8.0..=30.0);
+        t += (exp_ms(rng, episode_mean_s) * 0.5).round() as u64;
+        let mut cur = MediaState::PLAYING;
+        while t + 400 < win_end {
+            let steps = rng.gen_range(1usize..=4);
+            for _ in 0..steps {
+                if t + 200 >= win_end {
+                    break;
+                }
+                let candidates: Vec<MediaState> =
+                    MediaState::ALL.into_iter().filter(|&m| m != cur).collect();
+                cur = candidates[rng.gen_range(0..candidates.len())];
+                world = world.at(
+                    Duration::from_millis(t),
+                    Action::SetViewerMedia {
+                        id: id.clone(),
+                        media: cur,
+                    },
+                );
+                let dwell_ms = match rng.gen_range(0..10) {
+                    0..=2 => rng.gen_range(80..=700), // sub-keyframe bounce
+                    3..=6 => sample_lognormal(rng, 2_800.0, 0.55).clamp(900.0, 7_500.0) as u64,
+                    _ => rng.gen_range(8_000..=22_000),
+                };
+                t = t.saturating_add(dwell_ms);
+            }
+            // Usually return to PLAYING between episodes; departing non-healthy viewers can stay paused.
+            if (id == "healthy" || rng.gen_bool(0.75)) && cur != MediaState::PLAYING && t < win_end
+            {
+                cur = MediaState::PLAYING;
+                world = world.at(
+                    Duration::from_millis(t),
+                    Action::SetViewerMedia {
+                        id: id.clone(),
+                        media: cur,
+                    },
+                );
+            }
+            t += exp_ms(rng, episode_mean_s).round() as u64;
+        }
+    }
+
+    // Coordinated multi-viewer transitions (all audio-only, all paused, or mixed partition).
+    if rng.gen_bool(0.55) {
+        let mut st = regime_start_ms + rng.gen_range(1_000..=6_000);
+        for _ in 0..rng.gen_range(1usize..=3) {
+            let dur_ms = rng.gen_range(500..=6_000);
+            let end_ms = st + dur_ms;
+            if end_ms + 500 >= faults_end_ms {
+                break;
+            }
+            let include_healthy = rng.gen_bool(0.40);
+            let targets: Vec<&str> = viewer_lifetimes
+                .iter()
+                .filter(|(id, join_ms, leave_ms)| {
+                    (include_healthy || id != "healthy")
+                        && *join_ms + 400 <= st
+                        && *leave_ms > end_ms + 400
+                })
+                .map(|(id, _, _)| id.as_str())
+                .collect();
+            if targets.len() >= 2 {
+                let mode = rng.gen_range(0..3);
+                for id in &targets {
+                    let media = match mode {
+                        0 => MediaState::AUDIO_ONLY,
+                        1 => MediaState::PAUSED,
+                        _ => sample_non_playing_media(rng),
+                    };
+                    world = world
+                        .at(
+                            Duration::from_millis(st + rng.gen_range(0..=250)),
+                            Action::SetViewerMedia {
+                                id: (*id).to_string(),
+                                media,
+                            },
+                        )
+                        .at(
+                            Duration::from_millis(end_ms + rng.gen_range(0..=400)),
+                            Action::SetViewerMedia {
+                                id: (*id).to_string(),
+                                media: MediaState::PLAYING,
+                            },
+                        );
+                }
+            }
+            st = end_ms + rng.gen_range(4_000..=18_000);
+        }
+    }
+
+    world
 }
 
 fn check_recovery_viewer(

@@ -9,7 +9,8 @@ pub use self::mqtt::run;
 pub struct ViewerOffer {
     pub viewer_id: String,
     pub sdp: String,
-    pub paused: bool,
+    pub video: bool,
+    pub audio: bool,
     pub reply: oneshot::Sender<Result<String, String>>,
 }
 

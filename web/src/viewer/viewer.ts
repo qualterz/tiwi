@@ -30,6 +30,8 @@ const OFFER_TIMEOUT_MS = 10_000;
 const HANDSHAKE_TIMEOUT_MS = 15_000;
 const DISCONNECT_UI_DELAY_MS = 1500;
 const DISCONNECT_GRACE_MS = 5000;
+const BACKGROUND_VIDEO_PAUSE_MS = 15_000;
+const RESUME_FRAME_TIMEOUT_MS = 350;
 
 const nextMetricsDelay = () => {
   const rem = METRICS_INTERVAL_MS - (Date.now() % METRICS_INTERVAL_MS);
@@ -151,10 +153,15 @@ export function startViewer(
     };
   }
 
+  const isBackgroundHidden = () =>
+    document.hidden && document.pictureInPictureElement !== videoEl;
   const viewerId = getOrCreateViewerId();
   let destroyed = false;
   let state: ViewerState | null = null;
-  let mediaPaused = false;
+  let userPaused = false;
+  let bgVideoPaused = isBackgroundHidden();
+  let relayVideo = false;
+  let bgTimer: ReturnType<typeof setTimeout> | undefined;
   let playAttempt = 0;
   let gen = 0;
   let activePc: RTCPeerConnection | null = null;
@@ -168,6 +175,7 @@ export function startViewer(
   let statsTimer: ReturnType<typeof setTimeout> | undefined;
   let phaseTimer: ReturnType<typeof setTimeout> | undefined;
   let cancelGather: (() => void) | null = null;
+  let cancelResumeWait: (() => void) | null = null;
 
   const MAX_SEEN_EVENT_IVS = 512;
   const seenEventIvs = new Set<string>();
@@ -188,6 +196,48 @@ export function startViewer(
     return `ice=${pc.iceConnectionState}, dtls=${dtls}, online=${navigator.onLine}`;
   };
 
+  const clearBgTimer = () => {
+    clearTimeout(bgTimer);
+    bgTimer = undefined;
+  };
+
+  const clearResumeWait = () => {
+    cancelResumeWait?.();
+    cancelResumeWait = null;
+  };
+
+  const waitForResumeFrame = (myGen: number) => {
+    const finish = () => {
+      clearResumeWait();
+      if (gen !== myGen || destroyed || state !== "buffering" || userPaused) {
+        return;
+      }
+      transition("live");
+      tryPlay();
+    };
+    if (
+      document.hidden ||
+      videoEl.paused ||
+      !("requestVideoFrameCallback" in videoEl)
+    ) {
+      finish();
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let frameId: number | undefined;
+    const cancel = () => {
+      clearTimeout(timer);
+      if (frameId !== undefined) {
+        videoEl.cancelVideoFrameCallback(frameId);
+      }
+      if (cancelResumeWait === cancel) cancelResumeWait = null;
+    };
+    clearResumeWait();
+    cancelResumeWait = cancel;
+    timer = setTimeout(finish, RESUME_FRAME_TIMEOUT_MS);
+    frameId = videoEl.requestVideoFrameCallback(finish);
+  };
+
   const clearTimers = () => {
     clearTimeout(statsTimer);
     statsTimer = undefined;
@@ -195,6 +245,7 @@ export function startViewer(
     phaseTimer = undefined;
     cancelGather?.();
     cancelGather = null;
+    clearResumeWait();
   };
 
   const clearSignalingHooks = () => {
@@ -286,6 +337,8 @@ export function startViewer(
 
   const closePc = () => {
     playAttempt++;
+    relayVideo = false;
+    clearResumeWait();
     if (activePlayerDc) {
       const dc = activePlayerDc;
       activePlayerDc = null;
@@ -322,17 +375,34 @@ export function startViewer(
     pc.close();
   };
 
-  const setMediaPaused = (next: boolean) => {
-    if (mediaPaused === next) return;
-    mediaPaused = next;
+  const setUserPaused = (next: boolean) => {
+    if (userPaused === next) return;
+    userPaused = next;
     setPaused(next);
   };
 
-  const sendMediaPaused = (paused: boolean) => {
+  const desiredMedia = () => ({
+    video: !userPaused && !bgVideoPaused,
+    audio: !userPaused,
+  });
+
+  const sendMediaState = () => {
     if (!activePlayerDc || activePlayerDc.readyState !== "open") return;
+    const media = desiredMedia();
     try {
-      activePlayerDc.send(JSON.stringify({ paused }));
-    } catch {}
+      activePlayerDc.send(JSON.stringify(media));
+    } catch {
+      return;
+    }
+    if (
+      media.video &&
+      !relayVideo &&
+      state === "live" &&
+      activePc?.connectionState === "connected"
+    ) {
+      transition("buffering", "resume");
+    }
+    relayVideo = media.video;
   };
 
   const playVideo = async () => {
@@ -360,15 +430,14 @@ export function startViewer(
         }
       }
       console.warn("[Video] Play failed:", err);
-      if (videoEl.paused && !mediaPaused) pause();
+      if (videoEl.paused && !userPaused && !isBackgroundHidden()) pause();
     }
   };
 
   const tryPlay = () => {
     if (
-      mediaPaused ||
+      userPaused ||
       state === "buffering" ||
-      document.hidden ||
       !videoEl.paused ||
       !videoEl.srcObject ||
       activePc?.connectionState !== "connected"
@@ -379,11 +448,13 @@ export function startViewer(
   };
 
   const pause = () => {
-    if (destroyed || state === "invalid" || mediaPaused) return;
+    if (destroyed || state === "invalid" || userPaused) return;
+    clearBgTimer();
+    clearResumeWait();
     playAttempt++;
-    setMediaPaused(true);
+    setUserPaused(true);
     videoEl.pause();
-    sendMediaPaused(true);
+    sendMediaState();
     if (state === "buffering") {
       transition("live", "paused");
     }
@@ -391,21 +462,21 @@ export function startViewer(
 
   const play = () => {
     if (destroyed || state === "invalid") return;
-    const wasPaused = mediaPaused;
+    const wasUserPaused = userPaused;
+    clearBgTimer();
+    bgVideoPaused = isBackgroundHidden();
     if (isStandby(state)) {
-      setMediaPaused(false);
+      setUserPaused(false);
       void connect("play");
       return;
     }
     const connected = activePc?.connectionState === "connected";
-    if (wasPaused) {
-      sendMediaPaused(false);
-      if (connected && activePlayerDc?.readyState === "open") {
-        transition("buffering", "resume");
-      }
+    userPaused = false;
+    sendMediaState();
+    if (wasUserPaused) {
+      setPaused(false);
     }
-    setMediaPaused(false);
-    if ((wasPaused || connected) && videoEl.paused && videoEl.srcObject) {
+    if ((wasUserPaused || connected) && videoEl.paused && videoEl.srcObject) {
       void playVideo();
     }
   };
@@ -804,7 +875,7 @@ export function startViewer(
       activePlayerDc = playerDc;
       playerDc.onopen = () => {
         if (gen !== myGen || activePlayerDc !== playerDc) return;
-        sendMediaPaused(mediaPaused);
+        sendMediaState();
       };
       playerDc.onclose = () => {
         if (activePlayerDc === playerDc) {
@@ -824,9 +895,8 @@ export function startViewer(
             viewers?: number;
             uptimeMs?: number;
           };
-          if (pkt.resumed && state === "buffering" && !mediaPaused) {
-            transition("live");
-            tryPlay();
+          if (pkt.resumed && state === "buffering" && !userPaused) {
+            waitForResumeFrame(myGen);
           }
           if (typeof pkt.viewers === "number") {
             if (
@@ -1029,6 +1099,8 @@ export function startViewer(
         }
         try {
           const iv = crypto.getRandomValues(new Uint8Array(12));
+          const media = desiredMedia();
+          relayVideo = media.video;
           const cipher = await crypto.subtle.encrypt(
             { name: "AES-GCM", iv },
             key,
@@ -1036,7 +1108,7 @@ export function startViewer(
               JSON.stringify({
                 ts: Date.now(),
                 sdp: pc.localDescription!.sdp,
-                paused: mediaPaused,
+                ...media,
               }),
             ),
           );
@@ -1071,7 +1143,7 @@ export function startViewer(
   const onPause = () => {
     if (
       !videoEl.paused ||
-      mediaPaused ||
+      userPaused ||
       (state !== "live" && state !== "buffering")
     ) {
       return;
@@ -1082,7 +1154,7 @@ export function startViewer(
   };
 
   const onPlay = () => {
-    if (mediaPaused) {
+    if (userPaused) {
       play();
     }
   };
@@ -1107,24 +1179,57 @@ export function startViewer(
   const onPageHide = () => {
     gen++;
     clearTimers();
+    clearBgTimer();
     closeMqtt();
     closePc();
   };
 
   const onPageShow = (e: PageTransitionEvent) => {
     if (e.persisted) {
+      clearBgTimer();
+      bgVideoPaused = isBackgroundHidden();
       void connect("bfcache");
     }
   };
 
   const onVisibilityChange = () => {
-    if (!document.hidden) {
-      tryPlay();
+    if (destroyed || state === "invalid") return;
+    if (isBackgroundHidden()) {
+      if (!bgVideoPaused && !userPaused && bgTimer === undefined) {
+        bgTimer = setTimeout(() => {
+          bgTimer = undefined;
+          if (
+            destroyed ||
+            state === "invalid" ||
+            userPaused ||
+            !isBackgroundHidden()
+          ) {
+            return;
+          }
+          clearResumeWait();
+          bgVideoPaused = true;
+          sendMediaState();
+          if (state === "buffering") {
+            transition("live", "background-paused");
+          }
+        }, BACKGROUND_VIDEO_PAUSE_MS);
+      }
+      return;
     }
+
+    clearBgTimer();
+    if (bgVideoPaused) {
+      bgVideoPaused = false;
+      if (!userPaused) {
+        sendMediaState();
+      }
+    }
+    tryPlay();
   };
 
   videoEl.addEventListener("pause", onPause);
   videoEl.addEventListener("play", onPlay);
+  videoEl.addEventListener("leavepictureinpicture", onVisibilityChange);
   window.addEventListener("online", onOnline);
   window.addEventListener("offline", onOffline);
   window.addEventListener("pagehide", onPageHide);
@@ -1200,12 +1305,14 @@ export function startViewer(
       destroyed = true;
       gen++;
       clearTimers();
+      clearBgTimer();
       closeMqtt();
       closePc();
       videoEl.srcObject = null;
       videoEl.removeEventListener("error", onVideoError);
       videoEl.removeEventListener("pause", onPause);
       videoEl.removeEventListener("play", onPlay);
+      videoEl.removeEventListener("leavepictureinpicture", onVisibilityChange);
       window.removeEventListener("hashchange", onHashChange);
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);

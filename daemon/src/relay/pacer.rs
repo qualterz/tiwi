@@ -67,6 +67,7 @@ pub struct ShardPacer {
     window_start: Instant,
     window_bytes: usize,
     viewer_count: usize,
+    video_viewer_count: usize,
     max_queue: usize,
     congested: bool,
 }
@@ -85,6 +86,7 @@ impl ShardPacer {
             window_start: now,
             window_bytes: 0,
             viewer_count: 0,
+            video_viewer_count: 0,
             max_queue: PACER_MIN_QUEUE,
             congested: false,
         }
@@ -107,6 +109,7 @@ impl ShardPacer {
             self.high_rate_streak = 0;
             self.rate_bps = PACER_MIN_RATE_BPS;
             self.window_bytes = 0;
+            self.video_viewer_count = 0;
             self.congested = false;
         } else if (self.rate_initialized || self.rate_bps > PACER_MIN_RATE_BPS)
             && self.viewer_count > 0
@@ -116,6 +119,20 @@ impl ShardPacer {
             self.rate_bps = (self.rate_bps * scale).clamp(PACER_MIN_RATE_BPS, PACER_MAX_RATE_BPS);
         }
         self.viewer_count = viewers;
+        self.video_viewer_count = viewers;
+    }
+
+    pub(crate) fn set_video_viewer_count(&mut self, video_viewers: usize, ingest_bps: u64) {
+        if video_viewers > self.video_viewer_count && !self.congested && ingest_bps > 0 {
+            let target = (ingest_bps as f64 * video_viewers as f64 * PACER_RATE_MULTIPLIER)
+                .clamp(PACER_MIN_RATE_BPS, PACER_MAX_RATE_BPS);
+            if target > self.rate_bps {
+                self.rate_bps = target;
+                self.rate_initialized = true;
+                self.high_rate_streak = 0;
+            }
+        }
+        self.video_viewer_count = video_viewers;
     }
 
     pub(crate) fn seed_ingest_bps(&mut self, ingest_bps: u64) {
@@ -237,7 +254,7 @@ impl ShardPacer {
         // cold starts or sustained bitrate step-ups (>1.5x for 2 consecutive windows) jump
         // immediately to avoid queue buildup.
         if elapsed >= PACER_RATE_WINDOW_SECS {
-            if self.window_bytes >= 8_192 {
+            if self.video_viewer_count > 0 && self.window_bytes >= 8_192 {
                 let observed_bps = self.window_bytes as f64 / elapsed;
                 let target = (observed_bps * PACER_RATE_MULTIPLIER)
                     .clamp(PACER_MIN_RATE_BPS, PACER_MAX_RATE_BPS);
@@ -294,12 +311,12 @@ impl ShardPacer {
         let can_send_now = if priority {
             self.priority_queue.is_empty()
         } else {
-            self.is_empty()
+            self.is_empty() && self.tokens >= cost
         };
-        if can_send_now && self.tokens >= cost {
+        if can_send_now {
             match socket.send_to(payload, to_socket_addr(dest, is_dual_stack)) {
                 Ok(_) => {
-                    self.tokens -= cost;
+                    self.spend_tokens(cost);
                     counters.record_out(payload.len());
                     return;
                 }
@@ -307,7 +324,7 @@ impl ShardPacer {
                     // Fall through to enqueue so the packet is retried on the next flush.
                 }
                 Err(e) => {
-                    self.tokens -= cost;
+                    self.spend_tokens(cost);
                     counters.record_send_error();
                     trace!(err = %e, "Viewer UDP send_to error");
                     return;
@@ -329,6 +346,10 @@ impl ShardPacer {
         self.flush(now, socket, is_dual_stack, counters);
     }
 
+    fn spend_tokens(&mut self, cost: f64) {
+        self.tokens = (self.tokens - cost).max(-PACER_MAX_BURST_BYTES);
+    }
+
     pub(crate) fn flush<S: UdpTransport>(
         &mut self,
         now: Instant,
@@ -340,38 +361,33 @@ impl ShardPacer {
             return;
         }
         self.refill(now);
-        for q in [&mut self.priority_queue, &mut self.queue] {
+        for (q, gated) in [(&mut self.priority_queue, false), (&mut self.queue, true)] {
             while let Some((dest, data)) = q.front() {
-                let cost = data.len() as f64;
-                if self.tokens < cost {
+                let len = data.len();
+                let cost = len as f64;
+                if gated && self.tokens < cost {
                     return;
                 }
                 match socket.send_to(data, to_socket_addr(*dest, is_dual_stack)) {
-                    Ok(_) => {
-                        let len = data.len();
-                        self.tokens -= cost;
-                        counters.record_out(len);
-                        q.pop_front();
-                        self.queued_bytes = self.queued_bytes.saturating_sub(len);
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        return;
-                    }
+                    Ok(_) => counters.record_out(len),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                     Err(e) => {
-                        let len = data.len();
-                        self.tokens -= cost;
-                        q.pop_front();
-                        self.queued_bytes = self.queued_bytes.saturating_sub(len);
                         counters.record_send_error();
                         trace!(err = %e, "Viewer UDP send_to error");
                     }
                 }
+                q.pop_front();
+                self.tokens = (self.tokens - cost).max(-PACER_MAX_BURST_BYTES);
+                self.queued_bytes = self.queued_bytes.saturating_sub(len);
             }
         }
     }
 
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        let (_, data) = self.priority_queue.front().or_else(|| self.queue.front())?;
+        if !self.priority_queue.is_empty() {
+            return Some(now);
+        }
+        let (_, data) = self.queue.front()?;
         let deficit = (data.len() as f64 - self.tokens).max(0.0);
         Some(now + Duration::from_secs_f64(deficit / self.effective_rate_bps()))
     }
@@ -593,5 +609,60 @@ mod tests {
         pacer.drop_dest(dest);
         assert_eq!(pacer.queued_bytes, 0);
         assert!(pacer.effective_rate_bps() < base_rate);
+    }
+
+    #[test]
+    fn audio_priority_drains_before_queued_video_and_rate_survives_audio_only() {
+        struct Sink {
+            first_len: std::sync::atomic::AtomicUsize,
+        }
+        impl UdpTransport for Sink {
+            fn send_to(&self, buf: &[u8], _addr: SocketAddr) -> std::io::Result<usize> {
+                let _ = self.first_len.compare_exchange(
+                    0,
+                    buf.len(),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                Ok(buf.len())
+            }
+            fn recv_from(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                Err(std::io::Error::from(ErrorKind::WouldBlock))
+            }
+        }
+
+        let mut now = Instant::now();
+        let mut pacer = ShardPacer::new(now);
+        let counters = ShardCounters::new();
+        let dest: SocketAddr = "127.0.0.1:41004".parse().unwrap();
+        let sink = Sink {
+            first_len: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        // 15 Mbps video rate preserved when viewer switches to audio-only.
+        pacer.set_viewer_count(1);
+        pacer.seed_ingest_bps(1_875_000);
+        let initial_rate = pacer.rate_bps;
+        pacer.set_video_viewer_count(0, 1_875_000);
+
+        let audio = vec![0x80u8, 111, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut t = now;
+        for _ in 0..800 {
+            t += Duration::from_millis(5);
+            pacer.send_or_enqueue(t, dest, &[0x80u8; 100], true, &sink, false, &counters);
+        }
+        assert!((pacer.rate_bps - initial_rate).abs() < 1.0);
+
+        // Enqueue a video burst (draining tokens down below an audio packet), then send audio
+        // with priority=true at the same instant: audio must transmit immediately without waiting.
+        now = t;
+        let video = vec![0x80u8; 1200];
+        for _ in 0..30 {
+            pacer.send_or_enqueue(now, dest, &video, false, &sink, false, &counters);
+        }
+        assert!(pacer.queue.len() > 0);
+        sink.first_len.store(0, Ordering::Relaxed);
+        pacer.send_or_enqueue(now, dest, &audio, true, &sink, false, &counters);
+        assert_eq!(sink.first_len.load(Ordering::Relaxed), audio.len());
     }
 }
