@@ -30,6 +30,22 @@ const HAS_FINE_POINTER = window.matchMedia(
 const COMPOSER_TEXT_CLASS =
   "whitespace-pre-wrap break-words [overflow-wrap:anywhere] px-[7px] py-[7px] text-base leading-6 fine:py-[9px] fine:text-sm fine:leading-5";
 
+// Where the draft's last line meets the send button: 7px padding, the 26/28px
+// circle, 7px more.
+const SEND_ZONE_PX = 14 + (HAS_FINE_POINTER ? 26 : 28);
+
+let measureCtx: CanvasRenderingContext2D | null | undefined;
+
+function measureTextWidth(text: string, el: HTMLTextAreaElement): number {
+  if (measureCtx === undefined) {
+    measureCtx = document.createElement("canvas").getContext("2d");
+  }
+  if (!measureCtx || !text) return 0;
+  const cs = getComputedStyle(el);
+  measureCtx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+  return measureCtx.measureText(text).width;
+}
+
 // Mirrors daemon/src/chat.rs::sanitize_message_text (Twitch-style single-line formatting).
 const DISALLOWED_INVISIBLE_RE =
   /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u206F\u3164\uFEFF\uFFA0]|\uDB40[\uDC00-\uDC7F]/g;
@@ -210,25 +226,6 @@ function DiscordGlyph(props: { class?: string }) {
   );
 }
 
-function formatError(code: ChatErrorCode, retryAfterMs?: number): string {
-  switch (code) {
-    case "invalid_name":
-      return "Username must be 1–15 letters or digits (a-z, A-Z, 0-9).";
-    case "name_taken":
-      return "That username is already in use in this chat.";
-    case "rate_limited": {
-      const sec = Math.max(1, Math.ceil((retryAfterMs ?? COOLDOWN_MS) / 1000));
-      return `Slow down — wait ${sec}s before sending again.`;
-    }
-    case "message_too_long":
-      return `Message exceeds ${MAX_MESSAGE_CHARS} characters.`;
-    case "empty_message":
-      return "Message cannot be empty.";
-    case "discord_auth_failed":
-      return "Discord session expired or invalid. Please sign in again.";
-  }
-}
-
 export type ChatPanelProps = {
   connected: boolean;
   messages: ChatMessage[];
@@ -249,7 +246,8 @@ export function ChatPanel(props: ChatPanelProps) {
     loadIdentity(),
   );
   const [draft, setDraft] = createSignal("");
-  const [errorText, setErrorText] = createSignal<string | null>(null);
+  // Set once the draft's last line reaches the pinned send button.
+  const [sendBelow, setSendBelow] = createSignal(false);
   const [cooldownLeft, setCooldownLeft] = createSignal(0);
   const [mentionQuery, setMentionQuery] = createSignal<MentionQuery | null>(
     null,
@@ -269,7 +267,6 @@ export function ChatPanel(props: ChatPanelProps) {
   let wasIdentified = false;
   let cooldownUntil = 0;
   let cooldownTimer: ReturnType<typeof setInterval> | undefined;
-  let errorTimer: ReturnType<typeof setTimeout> | undefined;
   let cancelDiscordAuth: (() => void) | undefined;
 
   const selfNameLower = createMemo(
@@ -332,12 +329,6 @@ export function ChatPanel(props: ChatPanelProps) {
     }
   });
 
-  const showTransientError = (msg: string) => {
-    setErrorText(msg);
-    clearTimeout(errorTimer);
-    errorTimer = setTimeout(() => setErrorText(null), 4000);
-  };
-
   const startCooldown = (ms: number) => {
     const until = Date.now() + ms;
     cooldownUntil = until;
@@ -358,7 +349,6 @@ export function ChatPanel(props: ChatPanelProps) {
   createEffect(() => {
     const err = props.lastError;
     if (!err) return;
-    showTransientError(formatError(err.code, err.retryAfterMs));
     if (err.code === "rate_limited") {
       startCooldown(err.retryAfterMs ?? COOLDOWN_MS);
     } else if (err.code === "discord_auth_failed") {
@@ -420,7 +410,6 @@ export function ChatPanel(props: ChatPanelProps) {
     const next: ChatIdentity = { kind: "guest", name };
     setIdentity(next);
     saveIdentity(next);
-    setErrorText(null);
     closeAuthDialog();
   };
 
@@ -521,7 +510,6 @@ export function ChatPanel(props: ChatPanelProps) {
         setIdentity(next);
         saveIdentity(next);
         setDiscordBusy(false);
-        setErrorText(null);
         closeAuthDialog();
       } catch {
         setDiscordBusy(false);
@@ -541,7 +529,26 @@ export function ChatPanel(props: ChatPanelProps) {
   const syncInputHeight = (el: HTMLTextAreaElement | undefined) => {
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${el.scrollHeight}px`;
+    const cs = getComputedStyle(el);
+    const lineHeight = parseFloat(cs.lineHeight);
+    const padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+    // Pinned to the corner until the draft's last line reaches the button, which
+    // then drops into a row of its own below the textarea. The textarea is full
+    // width either way, so the test cannot feed back on itself.
+    const lastLine = el.value.slice(el.value.lastIndexOf("\n") + 1);
+    const below =
+      measureTextWidth(lastLine, el) + parseFloat(cs.paddingLeft) >=
+      el.clientWidth - SEND_ZONE_PX;
+    setSendBelow(below);
+    // Whole lines only — scrollHeight carries the browser's own rounding.
+    const lines = Math.max(
+      1,
+      Math.round((el.scrollHeight - padY) / lineHeight),
+    );
+    // A drop grants one spare line while the draft is still on its first, so the
+    // next line lands without growing the composer.
+    const spare = below && lines === 1 ? 1 : 0;
+    el.style.height = `${padY + (lines + spare) * lineHeight}px`;
     if (mirrorRef) mirrorRef.scrollTop = el.scrollTop;
   };
 
@@ -605,19 +612,13 @@ export function ChatPanel(props: ChatPanelProps) {
       openAuthDialog();
       return;
     }
-    if (!props.connected) {
-      showTransientError("Chat connects once the stream is live.");
-      return;
-    }
+    if (!props.connected) return;
     if (Date.now() < cooldownUntil) {
       return;
     }
     const text = sanitizeMessageText(draft());
     if (!text) return;
-    if ([...text].length > MAX_MESSAGE_CHARS) {
-      showTransientError(formatError("message_too_long"));
-      return;
-    }
+    if ([...text].length > MAX_MESSAGE_CHARS) return;
     const ok = props.onSend(
       id.kind === "discord"
         ? { text, discordToken: id.token }
@@ -626,11 +627,9 @@ export function ChatPanel(props: ChatPanelProps) {
     if (ok) {
       setDraft("");
       setMentionQuery(null);
+      setSendBelow(false);
       if (inputRef) inputRef.style.height = "";
-      setErrorText(null);
       startCooldown(COOLDOWN_MS);
-    } else {
-      showTransientError("Chat is not connected.");
     }
   };
 
@@ -677,7 +676,6 @@ export function ChatPanel(props: ChatPanelProps) {
 
     onCleanup(() => {
       clearInterval(cooldownTimer);
-      clearTimeout(errorTimer);
       cancelDiscordAuth?.();
       ro.disconnect();
       dialogRef.removeEventListener("close", onClose);
@@ -807,23 +805,12 @@ export function ChatPanel(props: ChatPanelProps) {
         </div>
 
         <div class="chat-composer relative shrink-0 bg-black p-2">
-          <Show when={errorText()}>
-            {(err) => (
-              <p
-                role="alert"
-                class="px-2 pb-2 text-[11px] leading-snug text-[#fb2c36] select-none"
-              >
-                {err()}
-              </p>
-            )}
-          </Show>
-
           <Show when={identity()}>
             <form
               onSubmit={submitMessage}
-              class="flex items-end border border-white/15 bg-black focus-within:border-white"
+              class="relative flex flex-col border border-white/15 bg-black focus-within:border-white"
             >
-              <div class="relative min-w-0 flex-1">
+              <div class="relative">
                 <Show when={activeMention()}>
                   {(m) => (
                     <div
@@ -908,18 +895,15 @@ export function ChatPanel(props: ChatPanelProps) {
                   class={`chat-scroll block max-h-[96px] w-full resize-none overflow-y-auto bg-transparent text-white placeholder:text-white/60 focus:outline-none disabled:cursor-default disabled:text-white/50 lg:max-h-[132px] ${COMPOSER_TEXT_CLASS}`}
                 />
               </div>
-              <Show when={draft().length >= 400}>
-                <span
-                  class={`flex h-[38px] shrink-0 select-none items-center pr-1.5 font-mono text-[10px] ${
-                    draft().length >= MAX_MESSAGE_CHARS
-                      ? "text-[#fb2c36]"
-                      : "text-white/50"
-                  }`}
-                >
-                  {MAX_MESSAGE_CHARS - draft().length}
-                </span>
-              </Show>
-              <div class="flex h-[38px] shrink-0 items-center pr-1.5">
+              {/* Pinned: the bottom inset centres the circle in the 38px first line.
+                  Below: pr and pb reuse the composer's px and py. */}
+              <div
+                class={
+                  sendBelow()
+                    ? "flex shrink-0 items-end justify-end pr-[7px] pb-[7px] fine:pb-[9px]"
+                    : "absolute bottom-[5px] right-[7px] flex items-center fine:bottom-[6px]"
+                }
+              >
                 <button
                   type="submit"
                   aria-label="Send message"
