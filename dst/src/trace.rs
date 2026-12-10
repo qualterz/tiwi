@@ -348,9 +348,15 @@ impl TraceWriter {
             drop(builder);
 
             let ts = format_utc_filename_ts(now);
-            let mut staging_os = path.as_os_str().to_os_string();
-            staging_os.push(format!(".append-{ts}.parquet"));
-            (PathBuf::from(staging_os), Some(path.clone()))
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| format!("trace path {} has no file name", path.display()))?;
+            let staging = path
+                .parent()
+                .unwrap_or_else(|| Path::new(""))
+                .join(format!("{stem}.append-{ts}.parquet"));
+            (staging, Some(path.clone()))
         } else {
             (path.clone(), None)
         };
