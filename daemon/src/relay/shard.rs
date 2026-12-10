@@ -62,6 +62,12 @@ pub struct ViewerSession {
     pub(crate) player_channel: Option<ChannelId>,
     pub(crate) player_stats_sent: bool,
     pub(crate) chat_tx: Option<mpsc::Sender<ChatEvent>>,
+    /// Hole-punching diagnostics: `a=candidate` lines in the viewer's offer.
+    pub(crate) offered_candidates: usize,
+    /// Hole-punching diagnostics: UDP datagrams dispatched to this viewer.
+    pub(crate) rx_packets: u32,
+    /// Hole-punching diagnostics: last ICE connection state reported by str0m.
+    pub(crate) ice_state: IceConnectionState,
 }
 
 impl ViewerSession {
@@ -452,6 +458,23 @@ pub fn tick_and_reap_viewers<S: UdpTransport>(
         let removed = dead_viewers.len();
         for (id, was_connected) in dead_viewers {
             if let Some(mut v) = viewers.remove(&id) {
+                if !was_connected {
+                    let hint = if v.rx_packets == 0 {
+                        "no UDP from viewer reached this shard: path blocked, or viewer sent no checks"
+                    } else {
+                        "UDP received but ICE/DTLS never completed"
+                    };
+                    warn!(
+                        viewer = %id,
+                        offered_candidates = v.offered_candidates,
+                        rx_packets = v.rx_packets,
+                        remote = ?v.remote_addr,
+                        ice = ?v.ice_state,
+                        age_ms = now.duration_since(v.created_at).as_millis() as u64,
+                        hint,
+                        "Viewer handshake failed"
+                    );
+                }
                 if let Some(addr) = v.remote_addr {
                     remove_addr_mapping(addr_to_viewer, addr, &id);
                     pacer.drop_dest(addr);
@@ -471,8 +494,6 @@ pub fn tick_and_reap_viewers<S: UdpTransport>(
             }
             if was_connected {
                 info!(viewer = %id, "Viewer disconnected");
-            } else {
-                debug!(viewer = %id, "Viewer handshake timed out");
             }
         }
         counters.viewers.fetch_sub(removed, Ordering::Relaxed);
@@ -528,8 +549,19 @@ pub fn drain_shard_udp<S: UdpTransport>(
 
         let source = from_socket_addr(raw_source);
         let dest = local_dest_for(source, bound);
-        let Ok(receive) = Receive::new(Protocol::Udp, source, dest, &udp_buf[..n]) else {
-            continue;
+        let receive = match Receive::new(Protocol::Udp, source, dest, &udp_buf[..n]) {
+            Ok(r) => r,
+            Err(e) => {
+                debug!(
+                    %source,
+                    %dest,
+                    len = n,
+                    first_bytes = ?&udp_buf[..n.min(24)],
+                    err = %e,
+                    "UDP packet rejected by str0m parser"
+                );
+                continue;
+            }
         };
         let input = Input::Receive(now, receive);
 
@@ -539,6 +571,7 @@ pub fn drain_shard_udp<S: UdpTransport>(
             && let Some(v) = viewers.get_mut(vid)
         {
             if v.rtc.accepts(&input) {
+                v.rx_packets = v.rx_packets.saturating_add(1);
                 if let Err(e) = v.rtc.handle_input(input) {
                     debug!(viewer = %vid, err = %e, "Viewer handle_input error");
                 }
@@ -571,9 +604,22 @@ pub fn drain_shard_udp<S: UdpTransport>(
             .iter()
             .find(|(_, v)| v.rtc.accepts(&input))
             .map(|(id, _)| id.clone());
+        if target_id.is_none() {
+            debug!(
+                %source,
+                %dest,
+                len = n,
+                stun = n > 0 && udp_buf[0] < 2,
+                "UDP packet matched no viewer"
+            );
+        }
         if let Some(vid) = target_id
             && let Some(v) = viewers.get_mut(&vid)
         {
+            if v.rx_packets == 0 {
+                debug!(viewer = %vid, %source, %dest, len = n, "First UDP packet from viewer");
+            }
+            v.rx_packets = v.rx_packets.saturating_add(1);
             if let Some(old) = v.remote_addr.replace(source) {
                 remove_addr_mapping(addr_to_viewer, old, &vid);
                 if v.connected && old != source {
@@ -617,6 +663,19 @@ pub fn build_viewer_session<S: UdpTransport>(
     counters: &ShardCounters,
 ) -> Result<(ViewerSession, String), String> {
     let offer = SdpOffer::from_sdp_string(&sdp).map_err(|e| format!("Invalid viewer SDP: {e}"))?;
+
+    // Counted from the raw SDP so candidates str0m cannot parse (e.g. mDNS `.local`) still show up.
+    let offered_candidates = sdp
+        .lines()
+        .filter(|l| l.starts_with("a=candidate:"))
+        .count();
+    for line in sdp.lines().filter(|l| {
+        l.starts_with("a=candidate:")
+            || l.starts_with("a=ice-ufrag:")
+            || l.starts_with("a=end-of-candidates")
+    }) {
+        debug!(viewer = %viewer_id, "Offer {}", line.trim());
+    }
 
     let mut rtc_cfg = RtcConfig::new()
         .set_rtp_mode(true)
@@ -677,6 +736,9 @@ pub fn build_viewer_session<S: UdpTransport>(
         .accept_offer(offer)
         .map_err(|e| format!("Failed to accept viewer offer: {e}"))?;
     let answer_sdp = answer.to_sdp_string();
+    for line in answer_sdp.lines().filter(|l| l.starts_with("a=candidate:")) {
+        debug!(viewer = %viewer_id, "Answer {}", line.trim());
+    }
 
     if let Some((codec, _)) = video_spec
         && !answer_has_active_video(&answer_sdp)
@@ -717,6 +779,9 @@ pub fn build_viewer_session<S: UdpTransport>(
         player_channel: None,
         player_stats_sent: false,
         chat_tx: None,
+        offered_candidates,
+        rx_packets: 0,
+        ice_state: IceConnectionState::New,
     };
 
     let _ = viewer.rtc.handle_input(Input::Timeout(now));
@@ -872,16 +937,26 @@ pub(crate) fn drain_viewer<S: UdpTransport>(
             Ok(Output::Event(ev)) => match ev {
                 Event::Connected => {
                     v.connected = true;
+                    info!(
+                        viewer = %v.id,
+                        remote = ?v.remote_addr,
+                        ice_ms = now.duration_since(v.created_at).as_millis() as u64,
+                        offered_candidates = v.offered_candidates,
+                        "Viewer connected"
+                    );
                     if v.video_active {
                         want_pli = true;
                         counters.force_pli.store(true, Ordering::Relaxed);
                     }
                     dirty = true;
-                    info!(viewer = %v.id, "Viewer connected");
                 }
-                Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                    let _ = v.rtc.close();
-                    dirty = true;
+                Event::IceConnectionStateChange(state) => {
+                    v.ice_state = state;
+                    debug!(viewer = %v.id, ?state, rx_packets = v.rx_packets, "Viewer ICE state");
+                    if state == IceConnectionState::Disconnected {
+                        let _ = v.rtc.close();
+                        dirty = true;
+                    }
                 }
                 Event::Closed => {
                     dirty = true;
