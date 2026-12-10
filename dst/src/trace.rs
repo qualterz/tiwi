@@ -53,6 +53,10 @@ pub fn generate_run_id(now: SystemTime) -> String {
     )
 }
 
+/// Git commit baked in by `build.rs` (`git rev-parse HEAD` at compile time). `None` when the
+/// build had no git repo available, so the column stays null instead of failing the run.
+const COMMIT: Option<&str> = option_env!("DST_COMMIT");
+
 pub struct TraceSummary {
     pub path: PathBuf,
     pub rows: u64,
@@ -122,6 +126,7 @@ macro_rules! define_sample_columns {
         fn wide_schema() -> Arc<Schema> {
             Arc::new(Schema::new(vec![
                 Field::new("run_id", DataType::Utf8, false),
+                Field::new("commit", DataType::Utf8, true),
                 Field::new("seed", DataType::UInt64, false),
                 Field::new("elapsed_ms", DataType::UInt64, false),
                 Field::new("row_kind", DataType::Utf8, false),
@@ -137,6 +142,7 @@ macro_rules! define_sample_columns {
             writer: Arc<TraceWriter>,
             len: usize,
             run_id: StringBuilder,
+            commit: StringBuilder,
             seed: UInt64Builder,
             elapsed_ms: UInt64Builder,
             row_kind: StringBuilder,
@@ -156,6 +162,7 @@ macro_rules! define_sample_columns {
                     writer,
                     len: 0,
                     run_id: StringBuilder::with_capacity(cap, cap * 36),
+                    commit: StringBuilder::with_capacity(cap, cap * 40),
                     seed: UInt64Builder::with_capacity(cap),
                     elapsed_ms: UInt64Builder::with_capacity(cap),
                     row_kind: StringBuilder::with_capacity(cap, cap * 8),
@@ -168,6 +175,7 @@ macro_rules! define_sample_columns {
 
             pub(crate) fn push_sample(&mut self, s: &SampleRow) -> Result<(), String> {
                 self.run_id.append_value(&self.writer.run_id);
+                self.commit.append_option(self.writer.commit);
                 self.seed.append_value(s.seed);
                 self.elapsed_ms.append_value(s.elapsed_ms);
                 self.row_kind.append_value("sample");
@@ -180,6 +188,7 @@ macro_rules! define_sample_columns {
 
             pub(crate) fn push_event(&mut self, e: &EventRow<'_>) -> Result<(), String> {
                 self.run_id.append_value(&self.writer.run_id);
+                self.commit.append_option(self.writer.commit);
                 self.seed.append_value(e.seed);
                 self.elapsed_ms.append_value(e.elapsed_ms);
                 self.row_kind.append_value("event");
@@ -204,6 +213,7 @@ macro_rules! define_sample_columns {
                 }
                 let cols: Vec<ArrayRef> = vec![
                     Arc::new(self.run_id.finish()),
+                    Arc::new(self.commit.finish()),
                     Arc::new(self.seed.finish()),
                     Arc::new(self.elapsed_ms.finish()),
                     Arc::new(self.row_kind.finish()),
@@ -314,6 +324,7 @@ pub struct TraceWriter {
     write_path: PathBuf,
     append_from: Option<PathBuf>,
     run_id: String,
+    commit: Option<&'static str>,
     schema: Arc<Schema>,
     inner: Mutex<Option<InnerWriter>>,
 }
@@ -375,6 +386,7 @@ impl TraceWriter {
             write_path,
             append_from,
             run_id,
+            commit: COMMIT,
             schema,
             inner: Mutex::new(Some(InnerWriter { writer, rows: 0 })),
         }))
@@ -519,6 +531,8 @@ impl TraceWriter {
 mod tests {
     use std::time::Duration;
 
+    use arrow_array::Array;
+
     use super::*;
 
     fn sample_row(seed: u64, i: u64) -> SampleRow {
@@ -634,7 +648,20 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        let total_rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
+        let mut total_rows: usize = 0;
+        for batch in reader {
+            let batch = batch.unwrap();
+            total_rows += batch.num_rows();
+            let col = batch
+                .column_by_name("commit")
+                .expect("commit column present")
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .expect("commit column is Utf8");
+            for i in 0..col.len() {
+                assert_eq!(col.value(i), COMMIT.unwrap_or(""));
+            }
+        }
         assert_eq!(total_rows, 18);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 
