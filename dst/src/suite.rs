@@ -54,6 +54,7 @@ pub struct SeedFailure {
 pub struct RunConfig {
     pub trace: Option<Arc<TraceWriter>>,
     pub sample_interval: Duration,
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 impl Default for RunConfig {
@@ -61,6 +62,7 @@ impl Default for RunConfig {
         Self {
             trace: None,
             sample_interval: Duration::from_millis(100),
+            stop: None,
         }
     }
 }
@@ -626,6 +628,7 @@ fn build_scenario(duration: Duration, seed: u64, cfg: &RunConfig) -> Scenario {
     let mut world = World::new(duration, seed)
         .run_meta_detail(run_meta_detail)
         .trace(cfg.trace.clone(), cfg.sample_interval)
+        .stop(cfg.stop.clone())
         .admission(max_peers, max_uplink_mbps)
         .source(source)
         .host_uplink(init_uplink)
@@ -1213,6 +1216,14 @@ pub fn run_seed(
         }
         Ok(())
     }) {
+        Ok(report) if report.stopped => {
+            record_end(
+                report.duration.as_millis() as u64,
+                "interrupt",
+                "interrupted (seed not resumable; rerun with --seed <n>)",
+            );
+            return Ok(());
+        }
         Ok(report) => report,
         Err(boxed) => {
             let (reason, report) = *boxed;

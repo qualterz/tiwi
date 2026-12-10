@@ -201,9 +201,11 @@ fn main() {
             std::process::exit(2);
         })
     });
+    let stop = Arc::new(AtomicBool::new(false));
     let run_cfg = RunConfig {
         trace: trace_writer.clone(),
         sample_interval: Duration::from_millis(sample_interval_ms),
+        stop: Some(Arc::clone(&stop)),
     };
 
     if let (Some(p), Some(tw)) = (&trace_path, &trace_writer) {
@@ -222,7 +224,6 @@ fn main() {
     let completed = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
     let sim_secs_done = AtomicU64::new(0);
-    let stop = Arc::new(AtomicBool::new(false));
     let interrupted = Arc::new(AtomicBool::new(false));
     let active_workers = Mutex::new(workers);
     let all_done = Condvar::new();
@@ -235,7 +236,7 @@ fn main() {
             if !interrupted.swap(true, Ordering::SeqCst) {
                 stop.store(true, Ordering::Relaxed);
                 eprintln!(
-                    "[DST] Ctrl-C received; stopping after in-flight seeds (press Ctrl-C again to force exit)"
+                    "[DST] Ctrl-C received; stopping workers and finalizing trace (press Ctrl-C again to force exit)"
                 );
             } else {
                 eprintln!("[DST] Second Ctrl-C received; forcing immediate exit");

@@ -12,6 +12,7 @@ use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::AddAssign;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::{Duration, Instant};
 
@@ -1746,6 +1747,7 @@ struct Report {
     viewers: Vec<ViewerReport>,
     events: Vec<(u64, String)>,
     timeline: Vec<TimelineTick>,
+    stopped: bool,
 }
 
 impl Report {
@@ -1841,6 +1843,7 @@ struct World {
     run_meta_detail: String,
     trace: Option<Arc<TraceWriter>>,
     sample_interval: Duration,
+    stop: Option<Arc<AtomicBool>>,
     max_peers: usize,
     max_uplink_mbps: f64,
     source: Source,
@@ -1858,6 +1861,7 @@ impl World {
             run_meta_detail: String::new(),
             trace: None,
             sample_interval: Duration::from_millis(100),
+            stop: None,
             max_peers: 0,
             max_uplink_mbps: 0.0,
             source: Source::cbr(8_000, 60),
@@ -1876,6 +1880,11 @@ impl World {
     fn trace(mut self, trace: Option<Arc<TraceWriter>>, sample_interval: Duration) -> Self {
         self.trace = trace;
         self.sample_interval = sample_interval.max(Duration::from_millis(1));
+        self
+    }
+
+    fn stop(mut self, stop: Option<Arc<AtomicBool>>) -> Self {
+        self.stop = stop;
         self
     }
 
@@ -2010,6 +2019,7 @@ impl World {
         let mut next_tick = t0 + Duration::from_secs(1);
         let mut next_sample = t0;
         let mut abort_err: Option<String> = None;
+        let mut stopped = false;
 
         while now <= end_time {
             net.borrow_mut().now = now;
@@ -2612,6 +2622,15 @@ impl World {
                 break;
             }
 
+            if self
+                .stop
+                .as_ref()
+                .is_some_and(|s| s.load(AtomicOrdering::Relaxed))
+            {
+                stopped = true;
+                break;
+            }
+
             // 7. Jump virtual clock to earliest deadline
             let mut next = end_time.min(source.next_deadline()).min(next_tick);
             if trace_buf.is_some() {
@@ -2701,6 +2720,7 @@ impl World {
             viewers: viewer_reports,
             events,
             timeline,
+            stopped,
         };
         match abort_err {
             Some(err) => Err(Box::new((err, report))),
