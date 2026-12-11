@@ -8,7 +8,9 @@ use std::time::{Duration, Instant, SystemTime};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use tiwi_daemon::format_utc_filename_ts;
-use tiwi_dst::{FailureKind, RunConfig, SeedFailure, TraceWriter, generate_run_id, run_seed};
+use tiwi_dst::{
+    COMMIT, FailureKind, RunConfig, SeedFailure, TraceWriter, generate_run_id, run_seed,
+};
 
 fn fmt_clock(secs: u64) -> String {
     if secs >= 3600 {
@@ -20,18 +22,6 @@ fn fmt_clock(secs: u64) -> String {
         )
     } else {
         format!("{:02}:{:02}", secs / 60, secs % 60)
-    }
-}
-
-fn fmt_sim(secs: u64) -> String {
-    if secs >= 86_400 {
-        format!("{}d{:02}h", secs / 86_400, (secs % 86_400) / 3600)
-    } else if secs >= 3600 {
-        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
-    } else if secs >= 60 {
-        format!("{}m{:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{secs}s")
     }
 }
 
@@ -208,17 +198,21 @@ fn main() {
         stop: Some(Arc::clone(&stop)),
     };
 
-    if let (Some(p), Some(tw)) = (&trace_path, &trace_writer) {
-        let mode = if tw.is_appending() { "append" } else { "new" };
-        eprintln!(
-            "[DST] run_id={run_id}  duration={sim_secs}s  seeds={seeds_label}  seed={root_seed}  workers={workers}  trace={}  mode={mode}  sample_interval={sample_interval_ms}ms",
-            p.display()
-        );
-    } else {
-        eprintln!(
-            "[DST] run_id={run_id}  duration={sim_secs}s  seeds={seeds_label}  seed={root_seed}  workers={workers}"
-        );
-    }
+    // Commit the binary was built from; "unknown" when built without a git repo.
+    let commit = COMMIT.unwrap_or("unknown");
+    let trace_suffix = match (&trace_path, &trace_writer) {
+        (Some(p), Some(tw)) => {
+            let mode = if tw.is_appending() { "append" } else { "new" };
+            format!(
+                "  trace={}  mode={mode}  sample_interval={sample_interval_ms}ms",
+                p.display()
+            )
+        }
+        _ => String::new(),
+    };
+    eprintln!(
+        "[DST] run_id={run_id}  commit={commit}  duration={sim_secs}s  seeds={seeds_label}  seed={root_seed}  workers={workers}{trace_suffix}"
+    );
 
     let next_idx = AtomicUsize::new(0);
     let completed = AtomicUsize::new(0);
@@ -319,14 +313,7 @@ fn main() {
             })
             .collect();
 
-        let target_sim_secs = seed_limit.map(|limit| limit as u64 * seed_secs);
-        let target_sim_str = target_sim_secs.map(fmt_sim);
-        let seed_dur_str = fmt_sim(seed_secs);
-        let seeds_col_w = seed_limit.map_or(21, |limit| 17 + limit.to_string().len() * 2);
-        let sim_col_w = match &target_sim_str {
-            Some(t) => 5 + t.len().max(6) + t.len(),
-            None => 5 + seed_dur_str.len().max(6) + seed_dur_str.len(),
-        };
+        let seeds_col_w = seed_limit.map_or(17, |limit| 13 + limit.to_string().len() * 2);
         let mut guard = active_workers.lock().unwrap();
         while *guard > 0 {
             let (g, _) = all_done
@@ -337,10 +324,10 @@ fn main() {
                 break;
             }
             let now = Instant::now();
-            let sim_total = sim_secs_done.load(Ordering::Relaxed);
             let done = completed.load(Ordering::Relaxed);
             let fail_n = failed.load(Ordering::Relaxed);
             let elapsed = now.duration_since(started).as_secs_f64();
+            let sim_total = sim_secs_done.load(Ordering::Relaxed);
             let avg_s_per_s = sim_total as f64 / (elapsed.max(1e-6) * workers as f64);
             let seeds_per_min = done as f64 * 60.0 / elapsed.max(1e-6);
             let elapsed_str = fmt_clock(elapsed as u64);
@@ -351,31 +338,22 @@ fn main() {
                 String::new()
             };
 
-            if let (Some(limit), Some(target_secs), Some(target_str)) =
-                (seed_limit, target_sim_secs, &target_sim_str)
-            {
-                let est_str = if sim_total > 0 && elapsed > 0.0 {
-                    let total_secs = (target_secs as f64 / (sim_total as f64 / elapsed))
-                        .round()
-                        .max(elapsed) as u64;
-                    fmt_clock(total_secs)
-                } else {
-                    "--:--".to_string()
-                };
-                let seeds_col = format!("seeds={done}/{limit} ({seeds_per_min:.1}/m)");
-                let sim_col = format!("sim={}/{target_str}", fmt_sim(sim_total));
-                eprintln!(
-                    "[DST] {seeds_col:<seeds_col_w$}  {sim_col:<sim_col_w$}  {speed_col:<15}  time={elapsed_str}/{est_str}{fail_suffix}"
-                );
-            } else {
-                let in_flight_sim = sim_total.saturating_sub(done as u64 * seed_secs);
-                let avg_cur = (in_flight_sim / (*guard as u64).max(1)).min(seed_secs);
-                let seeds_col = format!("seeds={done} ({seeds_per_min:.1}/m)");
-                let sim_col = format!("sim={}/{seed_dur_str}", fmt_sim(avg_cur));
-                eprintln!(
-                    "[DST] {seeds_col:<seeds_col_w$}  {sim_col:<sim_col_w$}  {speed_col:<15}  time={elapsed_str}{fail_suffix}"
-                );
-            }
+            let seeds_col = match seed_limit {
+                Some(limit) => format!("seeds={done}/{limit} ({seeds_per_min:.1}/m)"),
+                None => format!("seeds={done} ({seeds_per_min:.1}/m)"),
+            };
+            // Remaining wall time, projected from the observed seed completion rate.
+            let time_col = match seed_limit {
+                Some(limit) if done > 0 && elapsed > 0.0 => {
+                    let total_secs =
+                        (elapsed * limit as f64 / done as f64).round().max(elapsed) as u64;
+                    format!("{elapsed_str}/{}", fmt_clock(total_secs))
+                }
+                _ => elapsed_str,
+            };
+            eprintln!(
+                "[DST] {seeds_col:<seeds_col_w$}  {speed_col:<15}  time={time_col}{fail_suffix}"
+            );
         }
 
         handles

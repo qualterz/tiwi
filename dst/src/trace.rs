@@ -55,7 +55,7 @@ pub fn generate_run_id(now: SystemTime) -> String {
 
 /// Git commit baked in by `build.rs` (`git rev-parse HEAD` at compile time). `None` when the
 /// build had no git repo available, so the column stays null instead of failing the run.
-const COMMIT: Option<&str> = option_env!("DST_COMMIT");
+pub const COMMIT: Option<&str> = option_env!("DST_COMMIT");
 
 pub struct TraceSummary {
     pub path: PathBuf,

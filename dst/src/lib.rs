@@ -2,7 +2,7 @@ mod suite;
 mod trace;
 
 pub use suite::{FailureKind, RunConfig, SeedFailure, run_seed};
-pub use trace::{TraceSummary, TraceWriter, generate_run_id};
+pub use trace::{COMMIT, TraceSummary, TraceWriter, generate_run_id};
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
