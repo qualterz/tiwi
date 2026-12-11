@@ -1156,7 +1156,13 @@ struct SentFrameMeta {
 struct ViewerTick {
     t_secs: u64,
     frames_completed: u64,
+    /// Raw decode *events*. Kept only to detect numerator/denominator inconsistency;
+    /// decodability itself is measured on `frames_decodable_contiguous`.
     frames_decodable: u64,
+    /// Decode events that advanced the decoded-index span by exactly one frame.
+    frames_decodable_contiguous: u64,
+    /// Decodes making no forward progress within this tick window.
+    frames_late_or_duplicate: u64,
     frames_decodable_expected: u64,
     frames_expected: u64,
     e2e_p95_ms: Option<u64>,
@@ -1173,6 +1179,10 @@ struct ViewerTelemetry {
     audio_pkts_expected: u64,
     frames_completed: u64,
     frames_decodable: u64,
+    frames_decodable_contiguous: u64,
+    frames_gap_frames: u64,
+    frames_late_or_duplicate: u64,
+    frames_blocked_awaiting_kf: u64,
     frames_expected: u64,
     max_freeze_ms: u64,
     plis_sent: u64,
@@ -1181,22 +1191,31 @@ struct ViewerTelemetry {
     ticks: Vec<ViewerTick>,
     prev_fc: u64,
     prev_fd: u64,
-    prev_fde: u64,
+    prev_fdc: u64,
+    prev_lod: u64,
+    prev_fde: Option<u64>,
     prev_fe: u64,
     prev_e2e_len: usize,
 }
 
 impl ViewerTelemetry {
-    fn post_kf_expected(&self) -> u64 {
+    /// Size of the decoded-index span: the frame indices a viewer could have decoded
+    /// between its first decoded frame and the last frame offered to it. `None` means the
+    /// span is not defined yet; callers must report that as *undetermined* rather than
+    /// substitute a fallback that silently yields 100%.
+    fn post_kf_expected(&self) -> Option<u64> {
         match (self.first_decoded_frame_idx, self.last_expected_frame_idx) {
-            (Some(first), Some(last)) if last >= first => last - first + 1,
-            (Some(_), _) => self.frames_decodable.max(1),
-            (None, _) => 0,
+            (Some(first), Some(last)) if last >= first => Some(last - first + 1),
+            _ => None,
         }
     }
 
     fn snapshot_tick(&mut self, t_secs: u64) {
         let cur_fde = self.post_kf_expected();
+        let fde_delta = match (cur_fde, self.prev_fde) {
+            (Some(cur), Some(prev)) if cur >= prev => cur - prev,
+            _ => 0,
+        };
         let mut e2e = self.e2e_latency_ms[self.prev_e2e_len..].to_vec();
         self.prev_e2e_len = self.e2e_latency_ms.len();
         e2e.sort_unstable();
@@ -1205,12 +1224,18 @@ impl ViewerTelemetry {
             t_secs,
             frames_completed: self.frames_completed.saturating_sub(self.prev_fc),
             frames_decodable: self.frames_decodable.saturating_sub(self.prev_fd),
-            frames_decodable_expected: cur_fde.saturating_sub(self.prev_fde),
+            frames_decodable_contiguous: self
+                .frames_decodable_contiguous
+                .saturating_sub(self.prev_fdc),
+            frames_late_or_duplicate: self.frames_late_or_duplicate.saturating_sub(self.prev_lod),
+            frames_decodable_expected: fde_delta,
             frames_expected: self.frames_expected.saturating_sub(self.prev_fe),
             e2e_p95_ms: percentile(&e2e, 0.95),
         });
         self.prev_fc = self.frames_completed;
         self.prev_fd = self.frames_decodable;
+        self.prev_fdc = self.frames_decodable_contiguous;
+        self.prev_lod = self.frames_late_or_duplicate;
         self.prev_fde = cur_fde;
         self.prev_fe = self.frames_expected;
     }
@@ -1262,6 +1287,10 @@ struct Viewer {
     telemetry: ViewerTelemetry,
     last_decoded_frame_at: Option<Instant>,
     last_decoded_frame_idx: Option<u64>,
+    /// Highest decoded frame index seen, never decreasing. `last_decoded_frame_idx` tracks
+    /// the most recent decode and can move backwards on out-of-order delivery, so it cannot
+    /// be used as the reference for contiguous-progress accounting.
+    decoded_high_water: Option<u64>,
     needs_keyframe: bool,
     last_pli_sent_at: Option<Instant>,
     rx_frames: HashMap<u32, RxFrame>,
@@ -1309,6 +1338,7 @@ impl Viewer {
             },
             last_decoded_frame_at: None,
             last_decoded_frame_idx: None,
+            decoded_high_water: None,
             needs_keyframe: false,
             last_pli_sent_at: None,
             rx_frames: HashMap::new(),
@@ -1397,6 +1427,31 @@ impl Viewer {
 
     fn decode_frame(&mut self, now: Instant, frame_idx: u64, f: CompletedFrame) {
         self.telemetry.frames_decodable += 1;
+        // Decodability is a ratio against the decoded-index span, so only contiguous
+        // progress may feed the numerator. Re-decodes of the same index (PLI / keyframe
+        // restart) and indices skipped past are accounted separately instead of inflating
+        // the numerator above its denominator.
+        //
+        // The comparison must use a monotonic high-water mark, not `last_decoded_frame_idx`:
+        // a late frame arriving out of order moves that field backwards, which would let the
+        // next frames re-increment indices already counted and inflate the numerator again.
+        match self.decoded_high_water {
+            // First decode anchors the span; count it as decoded.
+            None => {
+                self.telemetry.frames_decodable_contiguous += 1;
+                self.decoded_high_water = Some(frame_idx);
+            }
+            Some(prev) if frame_idx > prev => {
+                self.telemetry.frames_gap_frames += frame_idx - prev - 1;
+                if frame_idx == prev + 1 {
+                    self.telemetry.frames_decodable_contiguous += 1;
+                }
+                self.decoded_high_water = Some(frame_idx);
+            }
+            // Same index re-decoded, or a late frame behind the high-water mark: a delivery
+            // anomaly, but never numerator progress.
+            Some(_) => self.telemetry.frames_late_or_duplicate += 1,
+        }
         self.last_decoded_frame_idx = Some(frame_idx);
         self.needs_keyframe = false;
         if self.telemetry.first_decoded_frame_idx.is_none() {
@@ -1602,10 +1657,7 @@ impl Viewer {
         self.telemetry.rtt_samples_ms.sort_unstable();
         self.telemetry.e2e_latency_ms.sort_unstable();
 
-        let dec_exp = match self.telemetry.post_kf_expected() {
-            0 => self.telemetry.frames_expected,
-            n => n,
-        };
+        let dec_exp = self.telemetry.post_kf_expected();
         ViewerReport {
             id: self.id,
             connected: self.telemetry.connected_at.is_some(),
@@ -1614,7 +1666,11 @@ impl Viewer {
                 self.telemetry.frames_completed,
                 self.telemetry.frames_expected,
             ),
-            decodable_frame_pct: pct(self.telemetry.frames_decodable, dec_exp),
+            decodable_frame_pct: pct(
+                self.telemetry.frames_decodable_contiguous,
+                dec_exp.unwrap_or(0),
+            ),
+            frames_blocked_awaiting_kf: self.telemetry.frames_blocked_awaiting_kf,
             audio_delivery_pct: pct(
                 self.telemetry.audio_pkts_rx,
                 self.telemetry.audio_pkts_expected,
@@ -1665,6 +1721,16 @@ struct TimelineTick {
 struct WindowReport {
     decodable_frame_pct: f64,
     e2e_p95_ms: Option<u64>,
+    /// No expected frame index was recorded across the window; the percentage is
+    /// meaningless and must not be compared against a threshold.
+    undetermined: bool,
+    /// Raw decode events exceeded the expected span. `pct()` clamps at 100%, so this
+    /// condition is otherwise silently hidden.
+    overcount: bool,
+    /// Decodes that made no forward progress (same index re-decoded, or a frame arriving
+    /// behind the high-water mark). Ordinary delivery behaviour, so this is context for a
+    /// low figure rather than a failure on its own.
+    late_or_duplicate: u64,
 }
 
 struct ViewerReport {
@@ -1673,6 +1739,10 @@ struct ViewerReport {
     survived: bool,
     frame_delivery_pct: f64,
     decodable_frame_pct: f64,
+    /// Frames offered while the session was still awaiting a keyframe. Attribution only:
+    /// a low decodability window with a high count here points at keyframe recovery rather
+    /// than at packet delivery.
+    frames_blocked_awaiting_kf: u64,
     audio_delivery_pct: f64,
     ttff_ms: Option<u64>,
     rtt_p95_ms: Option<u64>,
@@ -1683,11 +1753,14 @@ struct ViewerReport {
 }
 
 fn window_stats(ticks: &[ViewerTick], start_s: u64, end_s: u64) -> WindowReport {
-    let (mut fd, mut fde, mut e2e_max) = (0u64, 0u64, None::<u64>);
+    let (mut fd, mut fde, mut fde_raw, mut lod, mut e2e_max) =
+        (0u64, 0u64, 0u64, 0u64, None::<u64>);
     for tick in ticks {
         if tick.t_secs > start_s && tick.t_secs <= end_s {
-            fd += tick.frames_decodable;
+            fd += tick.frames_decodable_contiguous;
             fde += tick.frames_decodable_expected;
+            fde_raw += tick.frames_decodable;
+            lod += tick.frames_late_or_duplicate;
             if let Some(p95) = tick.e2e_p95_ms {
                 e2e_max = Some(e2e_max.map_or(p95, |cur| cur.max(p95)));
             }
@@ -1696,6 +1769,12 @@ fn window_stats(ticks: &[ViewerTick], start_s: u64, end_s: u64) -> WindowReport 
     WindowReport {
         decodable_frame_pct: pct(fd, fde),
         e2e_p95_ms: e2e_max,
+        // A window in which the expected span never advanced carries no information.
+        // Deciding this per-tick instead would flag any window whose first tick precedes
+        // the viewer's first decode, turning slow start-up into a false failure.
+        undetermined: fde == 0,
+        overcount: fde_raw > fde,
+        late_or_duplicate: lod,
     }
 }
 
@@ -2440,13 +2519,17 @@ impl World {
                             }
                         }
                         for (vid, session) in &relay_sessions {
+                            // Every offered frame is expected. Excluding frames while the
+                            // session awaits a keyframe froze the denominator exactly during
+                            // the stalls the decodability assertions are meant to catch.
                             if session.connected
                                 && session.rtc.is_alive()
                                 && session.video_active
-                                && (!session.awaiting_keyframe || frame.is_keyframe)
                                 && let Some(v) = viewers.get_mut(vid)
                             {
                                 v.telemetry.frames_expected += 1;
+                                v.telemetry.frames_blocked_awaiting_kf +=
+                                    u64::from(session.awaiting_keyframe);
                                 v.telemetry.last_expected_frame_idx = Some(frame_idx);
                             }
                         }
@@ -2512,12 +2595,12 @@ impl World {
                     congested_ticks += 1;
                 }
 
-                let (mut d_fc, mut d_fd, mut d_fde, mut d_fe) = (0u64, 0u64, 0u64, 0u64);
+                let (mut d_fc, mut d_fdc, mut d_fde, mut d_fe) = (0u64, 0u64, 0u64, 0u64);
                 for v in viewers.values_mut() {
                     v.telemetry.snapshot_tick(total_ticks);
                     if let Some(last) = v.telemetry.ticks.last() {
                         d_fc += last.frames_completed;
-                        d_fd += last.frames_decodable;
+                        d_fdc += last.frames_decodable_contiguous;
                         d_fde += last.frames_decodable_expected;
                         d_fe += last.frames_expected;
                     }
@@ -2557,7 +2640,7 @@ impl World {
                     active_unpaused_viewers,
                     tx_mbps: out_bytes as f64 * 8.0 / 1_000_000.0,
                     host_queue_delay_ms,
-                    decodable_frame_pct: pct(d_fd, d_fde),
+                    decodable_frame_pct: pct(d_fdc, d_fde),
                     frame_delivery_pct: pct(d_fc, d_fe),
                     host_drops: delta_drops,
                     relay_udp_drops: drops,

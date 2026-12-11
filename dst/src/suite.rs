@@ -1140,16 +1140,33 @@ fn check_recovery_viewer(
         ));
     }
     let window = viewer.window(start, end);
-    if window.decodable_frame_pct < 80.0 {
+    // An undetermined figure must never be compared against a threshold, because doing so
+    // either passes a broken viewer or blames the viewer for a DST bug.
+    if window.undetermined {
         errs.push(format!(
-            "{label} window decodable={:.1}% < 80.0%",
-            window.decodable_frame_pct
+            "{label} window decodability undetermined (no expected frame index recorded)"
+        ));
+    } else if window.decodable_frame_pct < 80.0 {
+        // Late/duplicate decodes are ordinary delivery behaviour and must not fail a run on
+        // their own, but they explain a low figure, so they ride along as context.
+        let anomaly = if window.overcount {
+            format!(", late/duplicate decodes: {}", window.late_or_duplicate)
+        } else {
+            String::new()
+        };
+        errs.push(format!(
+            "{label} window decodable={:.1}% < 80.0% (frames awaiting keyframe: {}{anomaly})",
+            window.decodable_frame_pct, viewer.frames_blocked_awaiting_kf
         ));
     }
     if !window.e2e_p95_ms.is_some_and(|ms| ms < 450) {
         errs.push(format!(
-            "{label} window e2e_p95={:?}ms >= 450ms",
-            window.e2e_p95_ms
+            "{} >= 450ms",
+            match window.e2e_p95_ms {
+                Some(ms) => format!("{label} window e2e_p95={ms}ms"),
+                // No samples means no measured latency, which is a stall, not a fast stream.
+                None => format!("{label} window has no e2e latency samples"),
+            }
         ));
     }
 }
@@ -1201,17 +1218,31 @@ pub fn run_seed(
             && live.t_secs == end_secs
             && let Some(window) = live.viewer_window("healthy", 3, end_secs)
         {
-            if window.decodable_frame_pct < 95.0 {
+            if window.undetermined {
                 return Err(format!(
-                    "healthy baseline window (3..{end_secs}s) decodable={:.1}% < 95.0%",
+                    "healthy baseline window (3..{end_secs}s) decodability undetermined (no expected frame index recorded)"
+                ));
+            }
+            if window.decodable_frame_pct < 95.0 {
+                let anomaly = if window.overcount {
+                    format!(", late/duplicate decodes: {}", window.late_or_duplicate)
+                } else {
+                    String::new()
+                };
+                return Err(format!(
+                    "healthy baseline window (3..{end_secs}s) decodable={:.1}% < 95.0%{anomaly}",
                     window.decodable_frame_pct
                 ));
             }
             if !window.e2e_p95_ms.is_some_and(|ms| ms < 450) {
-                return Err(format!(
-                    "healthy baseline window (3..{end_secs}s) e2e_p95={:?}ms >= 450ms",
-                    window.e2e_p95_ms
-                ));
+                return Err(match window.e2e_p95_ms {
+                    Some(ms) => format!(
+                        "healthy baseline window (3..{end_secs}s) e2e_p95={ms}ms >= 450ms"
+                    ),
+                    None => format!(
+                        "healthy baseline window (3..{end_secs}s) has no e2e latency samples"
+                    ),
+                });
             }
         }
         Ok(())
