@@ -4,9 +4,14 @@ node_modules
 # output
 out
 dist
+flamegraph*
 *.tgz
+*.parquet
+*.tmp
+*.log
 /daemon/target
 /dst/target
+/dst/seeds.txt
 /obs/rust/target
 /obs/.deps
 /obs/build
