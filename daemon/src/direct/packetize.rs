@@ -268,22 +268,24 @@ pub(crate) fn pts_to_rtp_timestamp(pts: i64, num: u32, den: u32, clock_hz: u32) 
 
 /// Splits an Annex-B byte stream (`00 00 01` or `00 00 00 01` start codes) into raw NAL unit slices.
 /// If no start code is found, yields the entire slice as a single NAL unit.
+///
+/// Locates each candidate zero byte with `memchr` (SSE2/AVX2 with runtime detection) instead
+/// of a byte-at-a-time search; candidate positions and the 3-then-4-byte priority match the
+/// straightforward per-offset scan exactly.
 fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
     let mut starts: Vec<(usize, usize)> = Vec::new();
+    let n = data.len();
     let mut i = 0;
-    while i + 2 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 {
-            if data[i + 2] == 1 {
-                starts.push((i, i + 3));
-                i += 3;
-                continue;
-            } else if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                starts.push((i, i + 4));
-                i += 4;
-                continue;
-            }
+    while let Some(z) = next_zero(data, i) {
+        if z + 2 < n && data[z + 1] == 0 && data[z + 2] == 1 {
+            starts.push((z, z + 3));
+            i = z + 3;
+        } else if z + 3 < n && data[z + 1] == 0 && data[z + 2] == 0 && data[z + 3] == 1 {
+            starts.push((z, z + 4));
+            i = z + 4;
+        } else {
+            i = z + 1;
         }
-        i += 1;
     }
 
     if starts.is_empty() {
@@ -307,6 +309,12 @@ fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
         }
     }
     nals
+}
+
+/// Returns the offset of the first zero byte at or after `from`. `memchr` dispatches to
+/// SSE2/AVX2 at runtime when available and falls back to a portable byte loop otherwise.
+fn next_zero(data: &[u8], from: usize) -> Option<usize> {
+    memchr::memchr(0, &data[from..]).map(|off| from + off)
 }
 
 /// RFC 6184 H.264 Single NAL Unit or FU-A fragmentation.
@@ -510,6 +518,142 @@ fn read_leb128(bytes: &[u8]) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_annex_b_covers_start_code_edge_cases() {
+        // 3-byte and 4-byte codes split cleanly between payloads.
+        let data = [0, 0, 1, 0x67, 0, 0, 0, 1, 0x65, 0, 0, 1, 0x41];
+        let nals = split_annex_b(&data);
+        assert_eq!(nals.len(), 3);
+        assert_eq!(nals[0], &[0x67][..]);
+        assert_eq!(nals[1], &[0x65][..]);
+        assert_eq!(nals[2], &[0x41][..]);
+
+        // No start code: the whole buffer is a single NAL.
+        assert_eq!(split_annex_b(&[1, 2, 3]), vec![&[1, 2, 3][..]]);
+
+        // Emulation-prevention pair (00 00 03) is not a start code.
+        assert_eq!(
+            split_annex_b(&[0x65, 0, 0, 3, 0x41]),
+            vec![&[0x65, 0, 0, 3, 0x41][..]]
+        );
+
+        // Trailing zeros never form a start code.
+        assert_eq!(
+            split_annex_b(&[0x65, 0, 0, 0, 0]),
+            vec![&[0x65, 0, 0, 0, 0][..]]
+        );
+
+        // Zero run before a 4-byte code: the start code is the trailing 00 00 00 01.
+        assert_eq!(split_annex_b(&[0, 0, 0, 0, 0, 1, 0x65]), vec![&[0x65][..]]);
+
+        // A start code at the very end yields no NAL after it.
+        assert!(split_annex_b(&[0x65, 0, 0, 1]).is_empty());
+
+        // Empty input yields nothing.
+        assert!(split_annex_b(&[]).is_empty());
+    }
+
+    #[test]
+    fn split_annex_b_finds_codes_across_word_boundaries() {
+        // 3-byte code straddling the first 8-byte scan window.
+        let mut data = vec![0xAA; 5];
+        data.extend_from_slice(&[0, 0, 1, 0x65, 0xBB, 0xCC]);
+        assert_eq!(split_annex_b(&data), vec![&[0x65, 0xBB, 0xCC][..]]);
+
+        // Zero-free first word, 3-byte code starting exactly at offset 8.
+        let mut data = vec![0xAA; 8];
+        data.extend_from_slice(&[0, 0, 1, 0x65]);
+        assert_eq!(split_annex_b(&data), vec![&[0x65][..]]);
+
+        // Zero inside the second word after a zero-free first word.
+        let mut data = vec![0xAA; 8];
+        data.extend_from_slice(&[0xBB, 0, 0, 1, 0x65, 0xCC, 0xDD, 0xEE]);
+        assert_eq!(split_annex_b(&data), vec![&[0x65, 0xCC, 0xDD, 0xEE][..]]);
+
+        // 4-byte code at offset 8 (tail path, zero run at the word edge).
+        let mut data = vec![0xAA; 8];
+        data.extend_from_slice(&[0, 0, 0, 0, 1, 0x41]);
+        assert_eq!(split_annex_b(&data), vec![&[0x41][..]]);
+
+        // Non-start-code zero inside the second word, then a real code.
+        let mut data = vec![0xAA; 9];
+        data.extend_from_slice(&[0, 0xAA, 0, 0, 0, 1, 0x41]);
+        assert_eq!(split_annex_b(&data), vec![&[0x41][..]]);
+    }
+
+    #[test]
+    fn split_annex_b_matches_naive_scan_on_random_buffers() {
+        // Ground truth: the original byte-at-a-time scan, verbatim.
+        fn naive(data: &[u8]) -> Vec<&[u8]> {
+            let mut starts: Vec<(usize, usize)> = Vec::new();
+            let n = data.len();
+            let mut i = 0;
+            while i < n {
+                let Some(off) = data[i..].iter().position(|&b| b == 0) else {
+                    break;
+                };
+                let z = i + off;
+                if z + 2 < n && data[z + 1] == 0 && data[z + 2] == 1 {
+                    starts.push((z, z + 3));
+                    i = z + 3;
+                } else if z + 3 < n && data[z + 1] == 0 && data[z + 2] == 0 && data[z + 3] == 1 {
+                    starts.push((z, z + 4));
+                    i = z + 4;
+                } else {
+                    i = z + 1;
+                }
+            }
+            if starts.is_empty() {
+                return if data.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![data]
+                };
+            }
+            let mut nals = Vec::with_capacity(starts.len());
+            for idx in 0..starts.len() {
+                let start = starts[idx].1;
+                let end = if idx + 1 < starts.len() {
+                    starts[idx + 1].0
+                } else {
+                    data.len()
+                };
+                if start < end {
+                    nals.push(&data[start..end]);
+                }
+            }
+            nals
+        }
+
+        // Deterministic LCG buffers at two zero densities (dense ~25%, sparse ~3%),
+        // lengths 0..=80 so buffers straddle the 8-byte scan window.
+        let mut state: u64 = 0x243F_6A88_85A3_08D3;
+        for density_mod in [4u64, 37] {
+            for round in 0..1_000 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let len = ((state >> 58) % 81) as usize;
+                let mut buf = vec![0u8; len];
+                for slot in buf.iter_mut() {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    *slot = if state.is_multiple_of(density_mod) {
+                        0
+                    } else {
+                        (state >> 56) as u8
+                    };
+                }
+                assert_eq!(
+                    split_annex_b(&buf),
+                    naive(&buf),
+                    "round {round} density {density_mod} len {len}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn pts_scales_to_rtp_clocks() {

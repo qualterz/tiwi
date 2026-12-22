@@ -31,6 +31,23 @@ const VIEWER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const STUN_REFRESH_AGE: Duration = Duration::from_secs(20);
 const MAX_SHARD_BATCH: usize = 64;
 const SHARD_UDP_POLL_CAP: Duration = Duration::from_millis(2);
+/// Unacknowledged video RTP packet gap at which we stop blasting P-frames so a viewer's
+/// RFC 3711 SRTP rollover counter (ROC) cannot desync past the 32,768 half-window during
+/// a blackout or prolonged downlink stall.
+const VIDEO_ROC_GUARD_GAP: u64 = 20_000;
+/// Upper gap bound below 32,768 where full-keyframe probes stop and single-packet probes take over.
+const VIDEO_ROC_KEYFRAME_PROBE_CAP: u64 = 28_000;
+/// Hard ceiling strictly below 32,768 (`2^15`) so SRTP ROC inference stays unambiguous.
+const VIDEO_ROC_HARD_CAP: u64 = 32_000;
+/// Minimum spacing between full-keyframe probes while ROC-guarded.
+const VIDEO_ROC_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+/// Fallback spacing for a single-packet probe when no keyframe arrives (e.g. long GOP).
+const VIDEO_ROC_FALLBACK_PROBE_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Idle wake floor for shard deadlines: keeps the shard polling at least every 50 ms even
+/// when no session or pacer deadline is pending.
+#[doc(hidden)]
+pub const SHARD_DEADLINE_FLOOR: Duration = Duration::from_millis(50);
 
 #[doc(hidden)]
 pub struct ViewerSession {
@@ -45,7 +62,10 @@ pub struct ViewerSession {
     pub(crate) video_pt: Option<Pt>,
     pub(crate) audio_pt: Option<Pt>,
     pub(crate) video_seq: u64,
+    pub(crate) video_acked_seq: u64,
     pub(crate) audio_seq: u64,
+    roc_probe_ts: Option<u32>,
+    roc_probe_last_at: Option<Instant>,
     pub(crate) rtx_configured: bool,
     pub last_rtt: Option<Duration>,
     pub min_rtt: Option<Duration>,
@@ -278,25 +298,16 @@ impl EgressShard {
                         viewer.awaiting_keyframe = video;
                         viewer.sync_audio_with_keyframe = video && audio;
                         viewer.chat_tx = Some(self.chat_tx.clone());
-                        if let Some(mut old) = self.viewers.insert(viewer_id.clone(), viewer) {
-                            if let Some(addr) = old.remote_addr {
-                                remove_addr_mapping(&mut self.addr_to_viewer, addr, &old.id);
-                                self.pacer.drop_dest(addr);
-                            }
-                            if let Some((orig, latched)) = old.latched_addr {
-                                self.pacer.drop_dest(orig);
-                                self.pacer.drop_dest(latched);
-                            }
-                            close_viewer(&mut old, &self.socket, self.bound.is_dual_stack);
-                            if let Some(tx) = &old.chat_tx {
-                                let _ = tx.try_send(ChatEvent::Closed {
-                                    viewer_id: old.id.clone(),
-                                });
-                            }
-                            // Undo extra pre-increment when replacing an existing viewer_id.
-                            self.counters.viewers.fetch_sub(1, Ordering::Relaxed);
-                            sync_shard_stats(&self.viewers, &mut self.pacer, &self.counters);
-                        }
+                        insert_viewer_session(
+                            viewer_id.clone(),
+                            viewer,
+                            &mut self.viewers,
+                            &mut self.addr_to_viewer,
+                            &mut self.pacer,
+                            &self.socket,
+                            self.bound.is_dual_stack,
+                            &self.counters,
+                        );
                         debug!(
                             viewer = %viewer_id,
                             shard = self.shard_id,
@@ -377,22 +388,14 @@ impl EgressShard {
                 true
             }
             ShardMsg::ClearViewers => {
-                let removed = self.viewers.len();
-                for (_, mut v) in std::mem::take(&mut self.viewers) {
-                    close_viewer(&mut v, &self.socket, self.bound.is_dual_stack);
-                    if let Some(tx) = &v.chat_tx {
-                        let _ = tx.try_send(ChatEvent::Closed {
-                            viewer_id: v.id.clone(),
-                        });
-                    }
-                }
-                self.addr_to_viewer.clear();
-                self.pacer.set_viewer_count(0);
-                if removed > 0 {
-                    self.counters.viewers.fetch_sub(removed, Ordering::Relaxed);
-                }
-                self.counters.connected_viewers.store(0, Ordering::Relaxed);
-                self.counters.set_peer_stats(None, None, None, 0);
+                clear_shard_viewers(
+                    &mut self.viewers,
+                    &mut self.addr_to_viewer,
+                    &mut self.pacer,
+                    &self.socket,
+                    self.bound.is_dual_stack,
+                    &self.counters,
+                );
                 self.congested = false;
                 true
             }
@@ -419,6 +422,13 @@ pub(crate) fn local_dest_for(source: SocketAddr, bound: &BoundCandidates) -> Soc
     }
 }
 
+/// Drives due viewer timeouts and reaps closed/timed-out sessions on every pass so
+/// continuous RTP traffic can never starve timeouts or leak closed sessions.
+///
+/// Returns the earliest deadline among the sessions surviving the pass (None when no
+/// session survives), so callers that already walked the sessions can reuse it instead
+/// of rescanning. The pacer and idle-floor terms of [`compute_shard_deadline`] are not
+/// included: read those after any congestion update, since they depend on it.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn tick_and_reap_viewers<S: UdpTransport>(
@@ -430,10 +440,11 @@ pub fn tick_and_reap_viewers<S: UdpTransport>(
     is_dual_stack: bool,
     counters: &ShardCounters,
     pli_tx: &mpsc::Sender<()>,
-) {
+) -> Option<Instant> {
     let mut dead_viewers: Vec<(String, bool)> = Vec::new();
     let mut want_pli = false;
     let mut stats_dirty = false;
+    let mut session_deadline: Option<Instant> = None;
 
     pacer.flush(now, socket, is_dual_stack, counters);
 
@@ -442,7 +453,7 @@ pub fn tick_and_reap_viewers<S: UdpTransport>(
             if let Err(e) = v.rtc.handle_input(Input::Timeout(now)) {
                 debug!(viewer = %id, err = %e, "Viewer timeout error");
             }
-            let (pli, dirty) = drain_viewer(now, v, pacer, true, socket, is_dual_stack, counters);
+            let (pli, dirty) = drain_viewer(now, v, pacer, socket, is_dual_stack, counters);
             want_pli |= pli;
             stats_dirty |= dirty;
         }
@@ -451,6 +462,14 @@ pub fn tick_and_reap_viewers<S: UdpTransport>(
             dead_viewers.push((id.clone(), v.connected));
         } else if !v.connected && now.duration_since(v.created_at) >= VIEWER_HANDSHAKE_TIMEOUT {
             dead_viewers.push((id.clone(), false));
+        } else {
+            // Survivors contribute to the deadline: their next timeout, plus the handshake
+            // grace deadline while unconnected, matching compute_shard_deadline's terms.
+            let mut due = v.next_timeout;
+            if !v.connected {
+                due = due.min(v.created_at + VIEWER_HANDSHAKE_TIMEOUT);
+            }
+            session_deadline = Some(session_deadline.map_or(due, |cur: Instant| cur.min(due)));
         }
     }
 
@@ -505,6 +524,8 @@ pub fn tick_and_reap_viewers<S: UdpTransport>(
     if want_pli {
         let _ = pli_tx.try_send(());
     }
+
+    session_deadline
 }
 
 fn remove_addr_mapping(
@@ -576,7 +597,7 @@ pub fn drain_shard_udp<S: UdpTransport>(
                     debug!(viewer = %vid, err = %e, "Viewer handle_input error");
                 }
                 let (pli, dirty) =
-                    drain_viewer(now, v, pacer, true, socket, bound.is_dual_stack, counters);
+                    drain_viewer(now, v, pacer, socket, bound.is_dual_stack, counters);
                 want_pli |= pli;
                 stats_dirty |= dirty;
                 continue;
@@ -591,7 +612,7 @@ pub fn drain_shard_udp<S: UdpTransport>(
                         debug!(viewer = %vid, err = %e, "Viewer handle_input error");
                     }
                     let (pli, dirty) =
-                        drain_viewer(now, v, pacer, true, socket, bound.is_dual_stack, counters);
+                        drain_viewer(now, v, pacer, socket, bound.is_dual_stack, counters);
                     want_pli |= pli;
                     stats_dirty |= dirty;
                     continue;
@@ -634,8 +655,7 @@ pub fn drain_shard_udp<S: UdpTransport>(
             if let Err(e) = v.rtc.handle_input(input) {
                 debug!(viewer = %vid, err = %e, "Viewer handle_input error");
             }
-            let (pli, dirty) =
-                drain_viewer(now, v, pacer, true, socket, bound.is_dual_stack, counters);
+            let (pli, dirty) = drain_viewer(now, v, pacer, socket, bound.is_dual_stack, counters);
             want_pli |= pli;
             stats_dirty |= dirty;
         }
@@ -680,6 +700,15 @@ pub fn build_viewer_session<S: UdpTransport>(
     let mut rtc_cfg = RtcConfig::new()
         .set_rtp_mode(true)
         .set_stats_interval(Some(Duration::from_secs(1)));
+
+    // Determinism (DST only): str0m picks the soonest incoming-stream pause check with
+    // `Streams::paused_at()`, a `find_map` over a process-randomly-seeded HashMap, so which
+    // stream's `PauseCheck` timer wins depends on iteration order and forks the wake schedule
+    // across runs. The relay does not act on `StreamPaused`, so push the check far beyond any
+    // simulated window. Production keeps the 1.5 s default.
+    if cfg!(feature = "dst") {
+        rtc_cfg = rtc_cfg.set_pause_threshold(Duration::from_secs(3600));
+    }
 
     if let Some(cert) = dtls_cert {
         rtc_cfg = rtc_cfg.set_dtls_cert(cert.clone());
@@ -763,7 +792,10 @@ pub fn build_viewer_session<S: UdpTransport>(
         video_pt: None,
         audio_pt: None,
         video_seq: 1,
+        video_acked_seq: 0,
         audio_seq: 1,
+        roc_probe_ts: None,
+        roc_probe_last_at: None,
         rtx_configured: false,
         last_rtt: None,
         min_rtt: None,
@@ -789,7 +821,6 @@ pub fn build_viewer_session<S: UdpTransport>(
         now,
         &mut viewer,
         pacer,
-        true,
         socket,
         bound.is_dual_stack,
         counters,
@@ -820,16 +851,50 @@ pub fn fanout_rtp_shard<S: UdpTransport>(
         if !v.connected || !v.rtc.is_alive() {
             continue;
         }
+        let mut is_roc_probe = false;
         if pkt.is_video {
             if !v.video_active {
                 continue;
             }
-            if v.awaiting_keyframe && v.video_mid.is_some() {
-                if !pkt.is_keyframe_start {
-                    continue;
+            let unacked = v.video_seq.saturating_sub(v.video_acked_seq);
+            if let Some(probe_ts) = v.roc_probe_ts {
+                if pkt.timestamp == probe_ts && unacked < VIDEO_ROC_HARD_CAP {
+                    is_roc_probe = true;
+                } else {
+                    v.roc_probe_ts = None;
                 }
-                v.awaiting_keyframe = false;
-                v.sync_audio_with_keyframe = false;
+            }
+            if !is_roc_probe {
+                if unacked >= VIDEO_ROC_GUARD_GAP {
+                    v.awaiting_keyframe = true;
+                    let since_probe = v
+                        .roc_probe_last_at
+                        .map(|t| now.saturating_duration_since(t));
+                    let send_kf_probe = pkt.is_keyframe_start
+                        && unacked < VIDEO_ROC_KEYFRAME_PROBE_CAP
+                        && since_probe.is_some_and(|d| d >= VIDEO_ROC_PROBE_INTERVAL);
+                    let send_single_probe = unacked < VIDEO_ROC_HARD_CAP
+                        && since_probe.is_some_and(|d| d >= VIDEO_ROC_FALLBACK_PROBE_INTERVAL);
+                    if send_kf_probe {
+                        v.roc_probe_ts = Some(pkt.timestamp);
+                        v.roc_probe_last_at = Some(now);
+                        is_roc_probe = true;
+                    } else if send_single_probe {
+                        v.roc_probe_last_at = Some(now);
+                        is_roc_probe = true;
+                    } else {
+                        if v.roc_probe_last_at.is_none() {
+                            v.roc_probe_last_at = Some(now);
+                        }
+                        continue;
+                    }
+                } else if v.awaiting_keyframe && v.video_mid.is_some() {
+                    if !pkt.is_keyframe_start {
+                        continue;
+                    }
+                    v.awaiting_keyframe = false;
+                    v.sync_audio_with_keyframe = false;
+                }
             }
         } else if !v.forwards_audio() {
             continue;
@@ -864,6 +929,9 @@ pub fn fanout_rtp_shard<S: UdpTransport>(
             .nackable(nackable);
 
             stream_tx.write_rtp(write);
+            if is_roc_probe && pkt.marker {
+                v.roc_probe_ts = None;
+            }
             if pkt.is_video && pkt.marker && v.pending_resume_notify && !v.awaiting_keyframe {
                 v.pending_resume_notify = false;
                 if let Some(cid) = v.player_channel
@@ -878,15 +946,7 @@ pub fn fanout_rtp_shard<S: UdpTransport>(
         }
 
         // Single-mutation invariant: drain immediately after write_rtp.
-        let (pli, dirty) = drain_viewer(
-            now,
-            v,
-            pacer,
-            !pkt.is_video,
-            socket,
-            is_dual_stack,
-            counters,
-        );
+        let (pli, dirty) = drain_viewer(now, v, pacer, socket, is_dual_stack, counters);
         want_pli |= pli;
         stats_dirty |= dirty;
     }
@@ -906,7 +966,6 @@ pub(crate) fn drain_viewer<S: UdpTransport>(
     now: Instant,
     v: &mut ViewerSession,
     pacer: &mut ShardPacer,
-    priority: bool,
     socket: &S,
     is_dual_stack: bool,
     counters: &ShardCounters,
@@ -924,15 +983,7 @@ pub(crate) fn drain_viewer<S: UdpTransport>(
                 let dest = v
                     .latched_addr
                     .map_or(t.destination, |(_, new_addr)| new_addr);
-                pacer.send_or_enqueue(
-                    now,
-                    dest,
-                    &t.contents,
-                    priority,
-                    socket,
-                    is_dual_stack,
-                    counters,
-                );
+                pacer.send_or_enqueue(now, dest, &t.contents, socket, is_dual_stack, counters);
             }
             Ok(Output::Event(ev)) => match ev {
                 Event::Connected => {
@@ -992,6 +1043,27 @@ pub(crate) fn drain_viewer<S: UdpTransport>(
                     }
                     dirty = true;
                 }
+                Event::MediaEgressStats(stats) => {
+                    if v.video_mid == Some(stats.mid)
+                        && let Some(remote) = stats.remote
+                    {
+                        let acked = *remote.maximum_sequence_number;
+                        if acked < v.video_seq {
+                            let was_guarded = v.video_seq.saturating_sub(v.video_acked_seq)
+                                >= VIDEO_ROC_GUARD_GAP;
+                            v.video_acked_seq = v.video_acked_seq.max(acked);
+                            let now_guarded = v.video_seq.saturating_sub(v.video_acked_seq)
+                                >= VIDEO_ROC_GUARD_GAP;
+                            if was_guarded && !now_guarded {
+                                v.roc_probe_ts = None;
+                                v.roc_probe_last_at = None;
+                                if v.video_active {
+                                    want_pli = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 Event::ChannelOpen(cid, label) => {
                     if label == CHAT_CHANNEL_LABEL {
                         v.chat_channel = Some(cid);
@@ -1031,6 +1103,8 @@ pub(crate) fn drain_viewer<S: UdpTransport>(
                                 v.awaiting_keyframe = false;
                                 v.pending_resume_notify = false;
                                 v.sync_audio_with_keyframe = false;
+                                v.roc_probe_ts = None;
+                                v.roc_probe_last_at = None;
                             }
                             debug!(viewer = %v.id, video, audio, "Viewer media state updated");
                         }
@@ -1096,7 +1170,69 @@ fn send_viewer_channel<S: UdpTransport>(
         let _ = ch.write(false, payload.as_bytes());
     }
     let _ = v.rtc.handle_input(Input::Timeout(now));
-    let _ = drain_viewer(now, v, pacer, true, socket, is_dual_stack, counters);
+    let _ = drain_viewer(now, v, pacer, socket, is_dual_stack, counters);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn insert_viewer_session<S: UdpTransport>(
+    viewer_id: String,
+    viewer: ViewerSession,
+    viewers: &mut BTreeMap<String, ViewerSession>,
+    addr_to_viewer: &mut HashMap<SocketAddr, String>,
+    pacer: &mut ShardPacer,
+    socket: &S,
+    is_dual_stack: bool,
+    counters: &ShardCounters,
+) -> bool {
+    let Some(mut old) = viewers.insert(viewer_id, viewer) else {
+        return false;
+    };
+    if let Some(addr) = old.remote_addr {
+        remove_addr_mapping(addr_to_viewer, addr, &old.id);
+        pacer.drop_dest(addr);
+    }
+    if let Some((orig, latched)) = old.latched_addr {
+        pacer.drop_dest(orig);
+        pacer.drop_dest(latched);
+    }
+    close_viewer(&mut old, socket, is_dual_stack);
+    if let Some(tx) = &old.chat_tx {
+        let _ = tx.try_send(ChatEvent::Closed {
+            viewer_id: old.id.clone(),
+        });
+    }
+    // Undo extra pre-increment when replacing an existing viewer_id.
+    counters.viewers.fetch_sub(1, Ordering::Relaxed);
+    sync_shard_stats(viewers, pacer, counters);
+    true
+}
+
+#[doc(hidden)]
+pub fn clear_shard_viewers<S: UdpTransport>(
+    viewers: &mut BTreeMap<String, ViewerSession>,
+    addr_to_viewer: &mut HashMap<SocketAddr, String>,
+    pacer: &mut ShardPacer,
+    socket: &S,
+    is_dual_stack: bool,
+    counters: &ShardCounters,
+) {
+    let removed = viewers.len();
+    for (_, mut v) in std::mem::take(viewers) {
+        close_viewer(&mut v, socket, is_dual_stack);
+        if let Some(tx) = &v.chat_tx {
+            let _ = tx.try_send(ChatEvent::Closed {
+                viewer_id: v.id.clone(),
+            });
+        }
+    }
+    addr_to_viewer.clear();
+    pacer.set_viewer_count(0);
+    if removed > 0 {
+        counters.viewers.fetch_sub(removed, Ordering::Relaxed);
+    }
+    counters.connected_viewers.store(0, Ordering::Relaxed);
+    counters.set_peer_stats(None, None, None, 0);
 }
 
 #[doc(hidden)]
@@ -1119,7 +1255,7 @@ pub fn compute_shard_deadline(
     viewers: &BTreeMap<String, ViewerSession>,
     pacer: &ShardPacer,
 ) -> Instant {
-    let mut earliest = now + Duration::from_millis(50);
+    let mut earliest = now + SHARD_DEADLINE_FLOOR;
     if let Some(pacer_due) = pacer.next_deadline(now) {
         earliest = earliest.min(pacer_due);
     }
@@ -1919,5 +2055,111 @@ mod tests {
             Some((false, true))
         );
         assert_eq!(parse_player_control(br#"{"paused":false}"#), None);
+    }
+
+    #[test]
+    fn video_roc_guard_bounds_unacked_seq_and_resumes_after_ack() {
+        let (sock, bound) = test_bound_and_socket();
+        let counters = ShardCounters::new();
+        let offer = sample_firefox_offer(
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+             c=IN IP4 0.0.0.0\r\n\
+             a=recvonly\r\n\
+             a=ice-ufrag:testufrag\r\n\
+             a=ice-pwd:testpassword123456789012\r\n\
+             a=mid:0\r\n\
+             a=rtcp-mux\r\n\
+             a=setup:actpass\r\n\
+             a=rtpmap:96 H264/90000\r\n",
+        );
+
+        let mut now = Instant::now();
+        let mut pacer = ShardPacer::new(now);
+        let (mut viewer, _) = build_viewer_session(
+            now,
+            "v-roc".to_string(),
+            offer,
+            None,
+            &bound,
+            None,
+            &mut pacer,
+            &sock,
+            &counters,
+        )
+        .unwrap();
+        viewer.connected = true;
+        viewer.video_mid = Some(Mid::from("0"));
+        viewer.video_pt = Some(96.into());
+        viewer.video_active = true;
+        viewer.awaiting_keyframe = false;
+        viewer.video_acked_seq = 100_000;
+        viewer.video_seq = 100_000 + VIDEO_ROC_GUARD_GAP;
+
+        let mut viewers = BTreeMap::new();
+        viewers.insert("v-roc".to_string(), viewer);
+        let (pli_tx, _) = mpsc::channel(4);
+
+        let send_video = |t: Instant,
+                          ts: u32,
+                          is_keyframe_start: bool,
+                          marker: bool,
+                          viewers: &mut BTreeMap<String, ViewerSession>,
+                          pacer: &mut ShardPacer| {
+            let pkt = Arc::new(SharedRtp {
+                is_video: true,
+                is_keyframe_start,
+                timestamp: ts,
+                wall_time: t,
+                marker,
+                payload: Arc::from([0x65u8, 0x00, 0x00, 0x01]),
+            });
+            fanout_rtp_shard(
+                t, &pkt, viewers, pacer, false, &sock, false, &counters, &pli_tx,
+            );
+        };
+
+        // Entering guard mode suppresses P-frames and anchors probe timer.
+        let seq_at_guard = viewers["v-roc"].video_seq;
+        send_video(now, 1000, false, true, &mut viewers, &mut pacer);
+        send_video(now, 1000, true, true, &mut viewers, &mut pacer);
+        assert_eq!(viewers["v-roc"].video_seq, seq_at_guard);
+        assert!(viewers["v-roc"].awaiting_keyframe);
+
+        // After probe interval, a full multi-packet keyframe probe is forwarded cleanly.
+        now += VIDEO_ROC_PROBE_INTERVAL;
+        send_video(now, 2000, true, false, &mut viewers, &mut pacer);
+        send_video(now, 2000, false, true, &mut viewers, &mut pacer);
+        assert_eq!(viewers["v-roc"].video_seq, seq_at_guard + 2);
+        assert!(viewers["v-roc"].awaiting_keyframe);
+        assert!(viewers["v-roc"].roc_probe_ts.is_none());
+
+        // Subsequent P-frames stay suppressed while still unacked.
+        send_video(now, 3000, false, true, &mut viewers, &mut pacer);
+        assert_eq!(viewers["v-roc"].video_seq, seq_at_guard + 2);
+
+        // Above keyframe probe cap, only a single-packet fallback probe is sent after fallback interval.
+        viewers.get_mut("v-roc").unwrap().video_seq = 100_000 + VIDEO_ROC_KEYFRAME_PROBE_CAP;
+        now += VIDEO_ROC_FALLBACK_PROBE_INTERVAL;
+        send_video(now, 4000, true, false, &mut viewers, &mut pacer);
+        send_video(now, 4000, false, true, &mut viewers, &mut pacer);
+        assert_eq!(
+            viewers["v-roc"].video_seq,
+            100_000 + VIDEO_ROC_KEYFRAME_PROBE_CAP + 1
+        );
+
+        // At hard cap (< 32,768), no video packet is sent at all so ROC can never wrap past 2^15.
+        viewers.get_mut("v-roc").unwrap().video_seq = 100_000 + VIDEO_ROC_HARD_CAP;
+        now += VIDEO_ROC_FALLBACK_PROBE_INTERVAL;
+        send_video(now, 5000, true, true, &mut viewers, &mut pacer);
+        assert_eq!(viewers["v-roc"].video_seq, 100_000 + VIDEO_ROC_HARD_CAP);
+
+        // Once RTCP RR acknowledges packets, normal forwarding resumes on the next keyframe.
+        let v = viewers.get_mut("v-roc").unwrap();
+        v.video_acked_seq = v.video_seq - 1;
+        send_video(now, 6000, false, true, &mut viewers, &mut pacer);
+        assert!(viewers["v-roc"].awaiting_keyframe);
+        send_video(now, 7000, true, true, &mut viewers, &mut pacer);
+        assert!(!viewers["v-roc"].awaiting_keyframe);
+        assert_eq!(viewers["v-roc"].video_seq, 100_000 + VIDEO_ROC_HARD_CAP + 1);
     }
 }

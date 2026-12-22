@@ -2222,6 +2222,7 @@ dependencies = [
  "dirs",
  "flate2",
  "hmac",
+ "memchr",
  "rand 0.8.8",
  "reqwest",
  "rumqttc",

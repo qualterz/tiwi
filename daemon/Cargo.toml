@@ -34,6 +34,7 @@ crossterm = { version = "0.28", optional = true }
 dirs = "6"
 flate2 = "1"
 hmac = "0.12"
+memchr = "2.8"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rumqttc = { version = "0.24", features = ["websocket", "use-rustls"] }
