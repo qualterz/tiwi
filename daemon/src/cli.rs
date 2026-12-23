@@ -10,7 +10,7 @@ use crate::config::Config;
     name = "tiwi",
     version = env!("TIWI_FULL_VERSION"),
     disable_version_flag = true,
-    about = "Zero-infrastructure peer-to-peer live streaming daemon"
+    about = "Direct live streaming daemon"
 )]
 pub struct Cli {
     /// Generate a new random stream token and save it to config.toml

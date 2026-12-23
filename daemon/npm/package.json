@@ -1,6 +1,6 @@
 {
   "name": "@qualterz/tiwi",
-  "description": "Zero-infrastructure peer-to-peer live streaming daemon",
+  "description": "Direct live streaming daemon",
   "type": "module",
   "bin": {
     "tiwi": "bin/tiwi.js"

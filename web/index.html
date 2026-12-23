@@ -7,8 +7,34 @@
       content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
     />
     <meta name="color-scheme" content="dark" />
+    <meta name="robots" content="noindex, follow" />
     <link rel="icon" type="image/svg+xml" href="./logo.svg" />
-    <title>Tiwi Stream</title>
+    <title>Tiwi Live</title>
+    <meta name="description" content="Open to watch live in the browser." />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Tiwi" />
+    <meta property="og:title" content="Tiwi Live" />
+    <meta
+      property="og:description"
+      content="Open to watch live in the browser."
+    />
+    <meta
+      property="og:image"
+      content="https://qualterz.github.io/tiwi/og-live.png"
+    />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Tiwi Live" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Tiwi Live" />
+    <meta
+      name="twitter:description"
+      content="Open to watch live in the browser."
+    />
+    <meta
+      name="twitter:image"
+      content="https://qualterz.github.io/tiwi/og-live.png"
+    />
     <script>
       (function () {
         var hashParams = new URLSearchParams(location.hash.slice(1));
@@ -43,6 +69,9 @@
     </script>
   </head>
   <body class="bg-black text-white antialiased">
+    <noscript>
+      <p><a href="./home/">Tiwi</a></p>
+    </noscript>
     <div id="root"></div>
     <script type="module" src="./src/viewer/main.tsx"></script>
   </body>

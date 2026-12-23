@@ -5,14 +5,823 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark" />
     <link rel="icon" type="image/svg+xml" href="../logo.svg" />
-    <title>Tiwi — Zero-infrastructure peer-to-peer live streaming</title>
+    <link rel="stylesheet" href="../src/base.css" />
+    <link rel="stylesheet" href="../src/landing/landing.css" />
+    <link rel="canonical" href="https://qualterz.github.io/tiwi/home/" />
+    <title>Tiwi — Live stream straight to your viewers</title>
     <meta
       name="description"
-      content="Stream directly from OBS Studio to browsers over WebRTC with no servers to host."
+      content="Stream from OBS Studio or WHIP directly to any browser over WebRTC. Free, open-source, sub-second latency, H.264/HEVC/AV1, and chat."
     />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Tiwi" />
+    <meta property="og:url" content="https://qualterz.github.io/tiwi/home/" />
+    <meta
+      property="og:title"
+      content="Tiwi — Live stream straight to your viewers"
+    />
+    <meta
+      property="og:description"
+      content="Stream from OBS Studio or WHIP directly to any browser over WebRTC. Free, open-source, sub-second latency, H.264/HEVC/AV1, and chat."
+    />
+    <meta
+      property="og:image"
+      content="https://qualterz.github.io/tiwi/og-image.png"
+    />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Tiwi — Live stream straight to your viewers"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:title"
+      content="Tiwi — Live stream straight to your viewers"
+    />
+    <meta
+      name="twitter:description"
+      content="Stream from OBS Studio or WHIP directly to any browser over WebRTC. Free, open-source, sub-second latency, H.264/HEVC/AV1, and chat."
+    />
+    <meta
+      name="twitter:image"
+      content="https://qualterz.github.io/tiwi/og-image.png"
+    />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "SoftwareApplication",
+            "name": "Tiwi",
+            "description": "Stream from OBS Studio or WHIP directly to any browser over WebRTC. Free, open-source, sub-second latency, H.264/HEVC/AV1, and chat.",
+            "url": "https://qualterz.github.io/tiwi/home/",
+            "image": "https://qualterz.github.io/tiwi/og-image.png",
+            "downloadUrl": "https://github.com/qualterz/tiwi/releases/latest",
+            "sameAs": ["https://github.com/qualterz/tiwi"],
+            "applicationCategory": "MultimediaApplication",
+            "applicationSubCategory": "Live Streaming",
+            "operatingSystem": "Windows, macOS, Linux",
+            "isAccessibleForFree": true,
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            }
+          },
+          {
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "How is Tiwi different from other platforms?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Tiwi is free and open-source, built for direct streaming without a platform in the middle. There are no ads, no viewer accounts, and no quality paywalls, with sub-second latency at your own bitrate and codec."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Do viewers need an account or app?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "No. Viewers open your watch link in any modern desktop or mobile browser and start watching immediately."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Is my stream private?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Your stream can be private or public depending on where your link is visible. The 256-bit stream token stays in the URL fragment, signaling and media are encrypted end-to-end, and you can regenerate the link to revoke access."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How many viewers can watch at once?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Viewer capacity is bounded by your upload bandwidth, since each viewer receives a separate stream. Run Tiwi on your computer for small groups, or run the standalone WHIP daemon on a server with a fast uplink to reach more viewers."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Can I use Tiwi without OBS Studio?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. Run the standalone Tiwi daemon with any app that supports WHIP, locally or on a server."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
   </head>
   <body class="bg-zinc-950 text-zinc-100 antialiased">
-    <div id="root"></div>
-    <script type="module" src="../src/landing/main.tsx"></script>
+    <div class="min-h-screen bg-zinc-950 px-4 py-12 sm:px-6 sm:py-16">
+      <main class="mx-auto w-full max-w-2xl space-y-12">
+        <header class="@container space-y-4">
+          <div class="flex items-center justify-between gap-4">
+            <div
+              class="inline-flex items-center gap-2 font-sans text-xs font-semibold uppercase tracking-[0.08em] text-white"
+            >
+              <svg
+                viewBox="24 37 464 438"
+                width="21"
+                height="20"
+                fill="none"
+                aria-hidden="true"
+                class="h-5 w-auto shrink-0"
+              >
+                <polygon
+                  points="134,37 178,37 256,115 212,115"
+                  fill="currentColor"
+                />
+                <polygon
+                  points="290,37 334,37 256,115 212,115"
+                  fill="currentColor"
+                />
+                <polygon
+                  points="444,115 488,159 488,475 444,431"
+                  fill="#F01E16"
+                />
+                <polygon
+                  points="24,431 444,431 488,475 68,475"
+                  fill="#AD120C"
+                />
+                <rect x="62" y="153" width="344" height="240" fill="#0A0A0A" />
+                <path
+                  d="M 24 115 H 444 V 431 H 24 Z M 62 153 V 393 H 406 V 153 Z"
+                  fill="currentColor"
+                  fill-rule="evenodd"
+                />
+                <polygon
+                  points="118,185 270,185 270,231 218,231 218,361 170,361 170,231 118,231"
+                  fill="currentColor"
+                />
+                <polygon points="250,253 352,307 250,361" fill="#FF2419" />
+              </svg>
+              <span class="leading-none">Tiwi</span>
+            </div>
+            <a
+              href="https://github.com/qualterz/tiwi"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1.5 font-sans text-xs font-medium uppercase tracking-[0.08em] text-white/60 hover:text-white"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 32 32"
+                fill="currentColor"
+                width="16"
+                height="16"
+                aria-hidden="true"
+                class="h-4 w-4"
+              >
+                <path
+                  fill-rule="evenodd"
+                  d="M16,2a14,14,0,0,0-4.43,27.28c.7.13,1-.3,1-.67s0-1.21,0-2.38c-3.89.84-4.71-1.88-4.71-1.88A3.71,3.71,0,0,0,6.24,22.3c-1.27-.86.1-.85.1-.85A2.94,2.94,0,0,1,8.48,22.9a3,3,0,0,0,4.08,1.16,2.93,2.93,0,0,1,.88-1.87c-3.1-.36-6.37-1.56-6.37-6.92a5.4,5.4,0,0,1,1.44-3.76,5,5,0,0,1,.14-3.7s1.17-.38,3.85,1.43a13.3,13.3,0,0,1,7,0c2.67-1.81,3.84-1.43,3.84-1.43a5,5,0,0,1,.14,3.7,5.4,5.4,0,0,1,1.44,3.76c0,5.38-3.27,6.56-6.39,6.91a3.33,3.33,0,0,1,.95,2.59c0,1.87,0,3.38,0,3.84s.25.81,1,.67A14,14,0,0,0,16,2Z"
+                />
+              </svg>
+              <span>GitHub</span>
+            </a>
+          </div>
+          <h1
+            class="landing-heading text-[clamp(1.375rem,3.85cqi,1.6875rem)] font-semibold tracking-tight text-white"
+          >
+            Live stream straight to your viewers.
+          </h1>
+        </header>
+
+        <section id="install" aria-label="Setup Tiwi" data-tabs="setup">
+          <div
+            class="flex flex-wrap items-center justify-between gap-x-4 border-b border-white/15"
+          >
+            <div
+              role="tablist"
+              aria-label="Setup method"
+              focusgroup="tablist nomemory"
+              class="flex overflow-x-auto"
+            >
+              <button
+                type="button"
+                role="tab"
+                id="tab-obs"
+                data-tab="obs"
+                aria-selected="true"
+                tabindex="0"
+                focusgroupstart
+                class="setup-tab shrink-0 cursor-pointer px-4 py-2.5 text-xs font-medium uppercase tracking-[0.08em]"
+              >
+                OBS Plugin
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-daemon"
+                data-tab="daemon"
+                aria-selected="false"
+                tabindex="-1"
+                class="setup-tab shrink-0 cursor-pointer px-4 py-2.5 text-xs font-medium uppercase tracking-[0.08em]"
+              >
+                Daemon
+              </button>
+            </div>
+            <a
+              href="https://github.com/qualterz/tiwi/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex shrink-0 items-center gap-1 py-2.5 text-xs font-medium uppercase tracking-[0.08em] text-white/60 hover:text-white"
+            >
+              <span>Releases</span>
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 32 32"
+                fill="currentColor"
+                width="16"
+                height="16"
+                aria-hidden="true"
+                class="h-3.5 w-3.5"
+              >
+                <path
+                  d="M10 6 10 8 22.59 8 6 24.59 7.41 26 24 9.41 24 22 26 22 26 6 10 6z"
+                />
+              </svg>
+            </a>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="tab-obs" data-panel="obs">
+            <div class="space-y-6 pt-5">
+              <div data-tabs="os">
+                <div
+                  role="tablist"
+                  aria-label="Operating system"
+                  focusgroup="tablist nomemory"
+                  class="mb-5 flex items-center gap-5"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    id="tab-windows"
+                    data-tab="windows"
+                    aria-selected="true"
+                    tabindex="0"
+                    focusgroupstart
+                    class="os-tab cursor-pointer py-1 text-xs font-medium"
+                  >
+                    Windows
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    id="tab-macos"
+                    data-tab="macos"
+                    aria-selected="false"
+                    tabindex="-1"
+                    class="os-tab cursor-pointer py-1 text-xs font-medium"
+                  >
+                    macOS
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    id="tab-linux"
+                    data-tab="linux"
+                    aria-selected="false"
+                    tabindex="-1"
+                    class="os-tab cursor-pointer py-1 text-xs font-medium"
+                  >
+                    Linux
+                  </button>
+                </div>
+
+                <p class="mb-4 text-xs text-white/50">OBS Studio 33+ plugin</p>
+
+                <div
+                  role="tabpanel"
+                  aria-labelledby="tab-windows"
+                  data-panel="windows"
+                  class="space-y-5"
+                >
+                  <div>
+                    <a
+                      href="https://github.com/qualterz/tiwi/releases/latest/download/tiwi-obs-windows-x64.msi"
+                      class="inline-flex items-center gap-2.5 bg-white px-4 py-2.5 text-sm font-medium text-zinc-950 hover:bg-white/90"
+                    >
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        viewBox="0 0 16 16"
+                        fill="currentColor"
+                        width="16"
+                        height="16"
+                        aria-hidden="true"
+                        class="h-4 w-4"
+                      >
+                        <path
+                          d="M13 7 12.3 6.3 8.5 10.1 8.5 1 7.5 1 7.5 10.1 3.7 6.3 3 7 8 12z"
+                        />
+                        <path
+                          d="M13,12v2H3v-2H2v2l0,0c0,0.6,0.4,1,1,1h10c0.6,0,1-0.4,1-1l0,0v-2H13z"
+                        />
+                      </svg>
+                      <span>Download Installer (.msi)</span>
+                    </a>
+                  </div>
+
+                  <div class="space-y-2">
+                    <p
+                      class="font-sans text-[11px] font-medium uppercase tracking-[0.08em] text-white/60"
+                    >
+                      PowerShell
+                    </p>
+                    <div
+                      class="flex items-stretch border border-white/15 bg-zinc-900/50"
+                    >
+                      <pre
+                        role="region"
+                        aria-label="Windows PowerShell install command"
+                        tabindex="0"
+                        class="min-w-0 flex-1 overflow-x-auto px-3.5 py-2.5 font-mono text-xs text-white/90 sm:text-sm"
+                      ><code id="cmd-win-ps">irm https://qualterz.github.io/tiwi/install.ps1 | iex</code></pre>
+                      <span
+                        class="relative inline-flex shrink-0 items-stretch border-l border-white/15"
+                      >
+                        <button
+                          type="button"
+                          command="--copy"
+                          commandfor="cmd-win-ps"
+                          aria-label="Copy Windows PowerShell command"
+                          class="copy-btn inline-flex min-h-10 min-w-10 cursor-pointer items-center justify-center bg-transparent text-white/70 hover:bg-[var(--control-muted)] hover:text-white data-[copied]:bg-[var(--control-muted)] data-[copied]:text-white data-[failed]:text-red-500"
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            viewBox="0 0 32 32"
+                            fill="currentColor"
+                            width="16"
+                            height="16"
+                            aria-hidden="true"
+                            class="copy-icon-copy h-4 w-4"
+                          >
+                            <path
+                              d="M28,10V28H10V10H28m0-2H10a2,2,0,0,0-2,2V28a2,2,0,0,0,2,2H28a2,2,0,0,0,2-2V10a2,2,0,0,0-2-2Z"
+                            />
+                            <path d="M4,18H2V4A2,2,0,0,1,4,2H18V4H4Z" />
+                          </svg>
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            viewBox="0 0 32 32"
+                            fill="currentColor"
+                            width="16"
+                            height="16"
+                            aria-hidden="true"
+                            class="copy-icon-check h-4 w-4"
+                          >
+                            <path
+                              d="M13 24 4 15 5.414 13.586 13 21.171 26.586 7.586 28 9 13 24z"
+                            />
+                          </svg>
+                        </button>
+                        <span
+                          role="status"
+                          class="copy-tip absolute right-0 bottom-[calc(100%+8px)] whitespace-nowrap"
+                        ></span>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  role="tabpanel"
+                  aria-labelledby="tab-macos"
+                  data-panel="macos"
+                  hidden="until-found"
+                  class="space-y-4"
+                >
+                  <div class="space-y-2">
+                    <p
+                      class="font-sans text-[11px] font-medium uppercase tracking-[0.08em] text-white/60"
+                    >
+                      Terminal
+                    </p>
+                    <div
+                      class="flex items-stretch border border-white/15 bg-zinc-900/50"
+                    >
+                      <pre
+                        role="region"
+                        aria-label="macOS terminal install command"
+                        tabindex="0"
+                        class="min-w-0 flex-1 overflow-x-auto px-3.5 py-2.5 font-mono text-xs text-white/90 sm:text-sm"
+                      ><code id="cmd-macos-sh">curl -fsSL https://qualterz.github.io/tiwi/install.sh | sh</code></pre>
+                      <span
+                        class="relative inline-flex shrink-0 items-stretch border-l border-white/15"
+                      >
+                        <button
+                          type="button"
+                          command="--copy"
+                          commandfor="cmd-macos-sh"
+                          aria-label="Copy macOS terminal command"
+                          class="copy-btn inline-flex min-h-10 min-w-10 cursor-pointer items-center justify-center bg-transparent text-white/70 hover:bg-[var(--control-muted)] hover:text-white data-[copied]:bg-[var(--control-muted)] data-[copied]:text-white data-[failed]:text-red-500"
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            viewBox="0 0 32 32"
+                            fill="currentColor"
+                            width="16"
+                            height="16"
+                            aria-hidden="true"
+                            class="copy-icon-copy h-4 w-4"
+                          >
+                            <path
+                              d="M28,10V28H10V10H28m0-2H10a2,2,0,0,0-2,2V28a2,2,0,0,0,2,2H28a2,2,0,0,0,2-2V10a2,2,0,0,0-2-2Z"
+                            />
+                            <path d="M4,18H2V4A2,2,0,0,1,4,2H18V4H4Z" />
+                          </svg>
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            viewBox="0 0 32 32"
+                            fill="currentColor"
+                            width="16"
+                            height="16"
+                            aria-hidden="true"
+                            class="copy-icon-check h-4 w-4"
+                          >
+                            <path
+                              d="M13 24 4 15 5.414 13.586 13 21.171 26.586 7.586 28 9 13 24z"
+                            />
+                          </svg>
+                        </button>
+                        <span
+                          role="status"
+                          class="copy-tip absolute right-0 bottom-[calc(100%+8px)] whitespace-nowrap"
+                        ></span>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  role="tabpanel"
+                  aria-labelledby="tab-linux"
+                  data-panel="linux"
+                  hidden="until-found"
+                  class="space-y-4"
+                >
+                  <div class="space-y-2">
+                    <p
+                      class="font-sans text-[11px] font-medium uppercase tracking-[0.08em] text-white/60"
+                    >
+                      Terminal
+                    </p>
+                    <div
+                      class="flex items-stretch border border-white/15 bg-zinc-900/50"
+                    >
+                      <pre
+                        role="region"
+                        aria-label="Linux terminal install command"
+                        tabindex="0"
+                        class="min-w-0 flex-1 overflow-x-auto px-3.5 py-2.5 font-mono text-xs text-white/90 sm:text-sm"
+                      ><code id="cmd-linux-sh">curl -fsSL https://qualterz.github.io/tiwi/install.sh | sh</code></pre>
+                      <span
+                        class="relative inline-flex shrink-0 items-stretch border-l border-white/15"
+                      >
+                        <button
+                          type="button"
+                          command="--copy"
+                          commandfor="cmd-linux-sh"
+                          aria-label="Copy Linux terminal command"
+                          class="copy-btn inline-flex min-h-10 min-w-10 cursor-pointer items-center justify-center bg-transparent text-white/70 hover:bg-[var(--control-muted)] hover:text-white data-[copied]:bg-[var(--control-muted)] data-[copied]:text-white data-[failed]:text-red-500"
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            viewBox="0 0 32 32"
+                            fill="currentColor"
+                            width="16"
+                            height="16"
+                            aria-hidden="true"
+                            class="copy-icon-copy h-4 w-4"
+                          >
+                            <path
+                              d="M28,10V28H10V10H28m0-2H10a2,2,0,0,0-2,2V28a2,2,0,0,0,2,2H28a2,2,0,0,0,2-2V10a2,2,0,0,0-2-2Z"
+                            />
+                            <path d="M4,18H2V4A2,2,0,0,1,4,2H18V4H4Z" />
+                          </svg>
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            viewBox="0 0 32 32"
+                            fill="currentColor"
+                            width="16"
+                            height="16"
+                            aria-hidden="true"
+                            class="copy-icon-check h-4 w-4"
+                          >
+                            <path
+                              d="M13 24 4 15 5.414 13.586 13 21.171 26.586 7.586 28 9 13 24z"
+                            />
+                          </svg>
+                        </button>
+                        <span
+                          role="status"
+                          class="copy-tip absolute right-0 bottom-[calc(100%+8px)] whitespace-nowrap"
+                        ></span>
+                      </span>
+                    </div>
+                  </div>
+                  <p class="text-xs text-white/50">
+                    Detects native and Flatpak OBS automatically.
+                  </p>
+                </div>
+              </div>
+
+              <ol
+                class="space-y-2 border-t border-white/10 pt-5 text-xs leading-relaxed text-white/70"
+              >
+                <li class="flex gap-3">
+                  <span class="shrink-0 font-mono text-[11px] text-white/45"
+                    >01</span
+                  >
+                  <span>
+                    Open
+                    <a
+                      href="https://obsproject.com/"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="text-white/85 underline decoration-white/30 underline-offset-4 hover:text-white hover:decoration-white"
+                      >OBS Studio 33+</a
+                    >. The Tiwi dock appears automatically.
+                  </span>
+                </li>
+                <li class="flex gap-3">
+                  <span class="shrink-0 font-mono text-[11px] text-white/45"
+                    >02</span
+                  >
+                  <span>
+                    Accept the recommended low-latency preset or keep your OBS
+                    settings.
+                  </span>
+                </li>
+                <li class="flex gap-3">
+                  <span class="shrink-0 font-mono text-[11px] text-white/45"
+                    >03</span
+                  >
+                  <span>
+                    Click Start Streaming and Copy Link. Viewers watch in the
+                    browser.
+                  </span>
+                </li>
+              </ol>
+            </div>
+          </div>
+
+          <div
+            role="tabpanel"
+            aria-labelledby="tab-daemon"
+            data-panel="daemon"
+            hidden="until-found"
+          >
+            <div class="space-y-6 pt-5">
+              <div class="space-y-4">
+                <p class="text-xs text-white/50">
+                  Standalone WHIP daemon · Node.js 18+
+                </p>
+                <div class="space-y-2">
+                  <p
+                    class="font-sans text-[11px] font-medium uppercase tracking-[0.08em] text-white/60"
+                  >
+                    Terminal
+                  </p>
+                  <div
+                    class="flex items-stretch border border-white/15 bg-zinc-900/50"
+                  >
+                    <pre
+                      role="region"
+                      aria-label="npm daemon command"
+                      tabindex="0"
+                      class="min-w-0 flex-1 overflow-x-auto px-3.5 py-2.5 font-mono text-xs text-white/90 sm:text-sm"
+                    ><code id="cmd-npm">npx @qualterz/tiwi</code></pre>
+                    <span
+                      class="relative inline-flex shrink-0 items-stretch border-l border-white/15"
+                    >
+                      <button
+                        type="button"
+                        command="--copy"
+                        commandfor="cmd-npm"
+                        aria-label="Copy npm command"
+                        class="copy-btn inline-flex min-h-10 min-w-10 cursor-pointer items-center justify-center bg-transparent text-white/70 hover:bg-[var(--control-muted)] hover:text-white data-[copied]:bg-[var(--control-muted)] data-[copied]:text-white data-[failed]:text-red-500"
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          viewBox="0 0 32 32"
+                          fill="currentColor"
+                          width="16"
+                          height="16"
+                          aria-hidden="true"
+                          class="copy-icon-copy h-4 w-4"
+                        >
+                          <path
+                            d="M28,10V28H10V10H28m0-2H10a2,2,0,0,0-2,2V28a2,2,0,0,0,2,2H28a2,2,0,0,0,2-2V10a2,2,0,0,0-2-2Z"
+                          />
+                          <path d="M4,18H2V4A2,2,0,0,1,4,2H18V4H4Z" />
+                        </svg>
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          viewBox="0 0 32 32"
+                          fill="currentColor"
+                          width="16"
+                          height="16"
+                          aria-hidden="true"
+                          class="copy-icon-check h-4 w-4"
+                        >
+                          <path
+                            d="M13 24 4 15 5.414 13.586 13 21.171 26.586 7.586 28 9 13 24z"
+                          />
+                        </svg>
+                      </button>
+                      <span
+                        role="status"
+                        class="copy-tip absolute right-0 bottom-[calc(100%+8px)] whitespace-nowrap"
+                      ></span>
+                    </span>
+                  </div>
+                </div>
+                <p class="text-xs leading-relaxed text-white/50">
+                  Prebuilt binaries without Node.js are available on
+                  <a
+                    href="https://github.com/qualterz/tiwi/releases/latest"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="text-white/75 underline decoration-white/30 underline-offset-4 hover:text-white hover:decoration-white"
+                    >GitHub Releases</a
+                  >.
+                </p>
+              </div>
+
+              <ol
+                class="space-y-2 border-t border-white/10 pt-5 text-xs leading-relaxed text-white/70"
+              >
+                <li class="flex gap-3">
+                  <span class="shrink-0 font-mono text-[11px] text-white/45"
+                    >01</span
+                  >
+                  <span> Run locally or on a server with fast uplink. </span>
+                </li>
+                <li class="flex gap-3">
+                  <span class="shrink-0 font-mono text-[11px] text-white/45"
+                    >02</span
+                  >
+                  <span>
+                    Set your WHIP server to
+                    <code class="font-mono text-white/85"
+                      >http://127.0.0.1:2000/whip</code
+                    >.
+                  </span>
+                </li>
+                <li class="flex gap-3">
+                  <span class="shrink-0 font-mono text-[11px] text-white/45"
+                    >03</span
+                  >
+                  <span>
+                    Start streaming and share the printed watch URL.
+                  </span>
+                </li>
+              </ol>
+            </div>
+          </div>
+        </section>
+
+        <section
+          id="features"
+          aria-labelledby="features-heading"
+          class="space-y-5 border-t border-white/10 pt-8"
+        >
+          <h2
+            id="features-heading"
+            class="font-sans text-xs font-medium uppercase tracking-[0.1em] text-zinc-400"
+          >
+            Features
+          </h2>
+          <dl class="space-y-4">
+            <div class="grid gap-1 sm:grid-cols-[12rem_1fr] sm:gap-x-6">
+              <dt class="text-sm font-medium text-white">Real-time video</dt>
+              <dd class="landing-copy text-sm leading-relaxed text-white/60">
+                Sub-second WebRTC video with no re-encoding, at your own bitrate
+                and codec (H.264, HEVC, or AV1 with Opus audio).
+              </dd>
+            </div>
+            <div class="grid gap-1 sm:grid-cols-[12rem_1fr] sm:gap-x-6">
+              <dt class="text-sm font-medium text-white">Link-based access</dt>
+              <dd class="landing-copy text-sm leading-relaxed text-white/60">
+                Watch in any browser with end-to-end encryption and no accounts
+                or installs.
+              </dd>
+            </div>
+            <div class="grid gap-1 sm:grid-cols-[12rem_1fr] sm:gap-x-6">
+              <dt class="text-sm font-medium text-white">Built-in chat</dt>
+              <dd class="landing-copy text-sm leading-relaxed text-white/60">
+                Live chat right next to the stream.
+              </dd>
+            </div>
+            <div class="grid gap-1 sm:grid-cols-[12rem_1fr] sm:gap-x-6">
+              <dt class="text-sm font-medium text-white">Flexible hosting</dt>
+              <dd class="landing-copy text-sm leading-relaxed text-white/60">
+                Stream from OBS Studio on your computer, or run the WHIP daemon
+                on a server with a faster uplink.
+              </dd>
+            </div>
+          </dl>
+        </section>
+
+        <section
+          id="faq"
+          aria-labelledby="faq-heading"
+          class="space-y-5 border-t border-white/10 pt-8"
+        >
+          <h2
+            id="faq-heading"
+            class="font-sans text-xs font-medium uppercase tracking-[0.1em] text-zinc-400"
+          >
+            FAQ
+          </h2>
+          <div class="space-y-1">
+            <details class="faq-item">
+              <summary
+                class="faq-summary py-2 text-sm font-medium text-white/90 hover:text-white"
+              >
+                How is Tiwi different from other platforms?
+              </summary>
+              <p
+                class="landing-copy pb-3 pl-6 text-xs leading-relaxed text-white/60"
+              >
+                Tiwi is free and open-source, built for direct streaming without
+                a platform in the middle. There are no ads, no viewer accounts,
+                and no quality paywalls, with sub-second latency at your own
+                bitrate and codec.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary
+                class="faq-summary py-2 text-sm font-medium text-white/90 hover:text-white"
+              >
+                Do viewers need an account or app?
+              </summary>
+              <p
+                class="landing-copy pb-3 pl-6 text-xs leading-relaxed text-white/60"
+              >
+                No. Viewers open your watch link in any modern desktop or mobile
+                browser and start watching immediately.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary
+                class="faq-summary py-2 text-sm font-medium text-white/90 hover:text-white"
+              >
+                Is my stream private?
+              </summary>
+              <p
+                class="landing-copy pb-3 pl-6 text-xs leading-relaxed text-white/60"
+              >
+                Your stream can be private or public depending on where your
+                link is visible. The 256-bit stream token stays in the URL
+                fragment, signaling and media are encrypted end-to-end, and you
+                can regenerate the link to revoke access.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary
+                class="faq-summary py-2 text-sm font-medium text-white/90 hover:text-white"
+              >
+                How many viewers can watch at once?
+              </summary>
+              <p
+                class="landing-copy pb-3 pl-6 text-xs leading-relaxed text-white/60"
+              >
+                Viewer capacity is bounded by your upload bandwidth, since each
+                viewer receives a separate stream. Run Tiwi on your computer for
+                small groups, or run the standalone WHIP daemon on a server with
+                a fast uplink to reach more viewers.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary
+                class="faq-summary py-2 text-sm font-medium text-white/90 hover:text-white"
+              >
+                Can I use Tiwi without OBS Studio?
+              </summary>
+              <p
+                class="landing-copy pb-3 pl-6 text-xs leading-relaxed text-white/60"
+              >
+                Yes. Run the standalone Tiwi daemon with any app that supports
+                WHIP, locally or on a server.
+              </p>
+            </details>
+          </div>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="../src/landing/main.ts"></script>
   </body>
 </html>
