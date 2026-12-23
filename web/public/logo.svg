@@ -5,13 +5,14 @@
       .frame { fill: #27272a; }
     }
   </style>
-  <polygon class="frame" points="134,37 178,37 256,115 212,115" />
-  <polygon class="frame" points="290,37 334,37 256,115 212,115" />
+  <polygon class="frame" fill="#27272a" points="134,37 178,37 256,115 212,115" />
+  <polygon class="frame" fill="#27272a" points="290,37 334,37 256,115 212,115" />
   <polygon points="444,115 488,159 488,475 444,431" fill="#F01E16" />
   <polygon points="24,431 444,431 488,475 68,475" fill="#AD120C" />
   <rect x="62" y="153" width="344" height="240" fill="#0A0A0A" />
   <path
     class="frame"
+    fill="#27272a"
     d="M 24 115 H 444 V 431 H 24 Z M 62 153 V 393 H 406 V 153 Z"
     fill-rule="evenodd"
   />
