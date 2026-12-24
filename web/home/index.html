@@ -76,10 +76,10 @@
             "mainEntity": [
               {
                 "@type": "Question",
-                "name": "How is Tiwi different from other platforms?",
+                "name": "How is Tiwi different?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Tiwi is free and open-source, built for direct streaming without a platform in the middle. There are no ads, no viewer accounts, and no quality paywalls, with sub-second latency at your own bitrate and codec."
+                  "text": "Tiwi is free and open-source, built for direct streaming without a platform in the middle. There are no ads or quality paywalls. You stream at your own bitrate and codec with low latency."
                 }
               },
               {
@@ -92,10 +92,10 @@
               },
               {
                 "@type": "Question",
-                "name": "Is my stream private?",
+                "name": "Who can access my stream?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Your stream can be private or public depending on where your link is visible. The 256-bit stream token stays in the URL fragment, signaling and media are encrypted end-to-end, and you can regenerate the link to revoke access."
+                  "text": "Anyone with your link. Share it privately with friends or post it publicly. The 256-bit stream token stays in the URL fragment, signaling and media are encrypted end-to-end, and you can regenerate the link to revoke access."
                 }
               },
               {
@@ -103,7 +103,7 @@
                 "name": "How many viewers can watch at once?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Viewer capacity is bounded by your upload bandwidth, since each viewer receives a separate stream. Run Tiwi on your computer for small groups, or run the standalone WHIP daemon on a server with a fast uplink to reach more viewers."
+                  "text": "Viewer capacity is bounded by your upload bandwidth, since each viewer receives a separate stream. Run Tiwi on your computer for small groups, or run the standalone WHIP daemon on a server with a fast uplink to handle more viewers."
                 }
               },
               {
@@ -706,28 +706,22 @@
             <div class="grid gap-1 sm:grid-cols-[12rem_1fr] sm:gap-x-6">
               <dt class="text-sm font-medium text-white">Real-time video</dt>
               <dd class="landing-copy text-sm leading-relaxed text-white/60">
-                Sub-second WebRTC video with no re-encoding, at your own bitrate
-                and codec (H.264, HEVC, or AV1 with Opus audio).
+                Low-latency WebRTC at your own bitrate and codec (H.264, HEVC,
+                or AV1).
               </dd>
             </div>
             <div class="grid gap-1 sm:grid-cols-[12rem_1fr] sm:gap-x-6">
               <dt class="text-sm font-medium text-white">Link-based access</dt>
               <dd class="landing-copy text-sm leading-relaxed text-white/60">
-                Watch in any browser with end-to-end encryption and no accounts
-                or installs.
-              </dd>
-            </div>
-            <div class="grid gap-1 sm:grid-cols-[12rem_1fr] sm:gap-x-6">
-              <dt class="text-sm font-medium text-white">Built-in chat</dt>
-              <dd class="landing-copy text-sm leading-relaxed text-white/60">
-                Live chat right next to the stream.
+                Viewers open your link in any browser to watch and chat over an
+                encrypted connection.
               </dd>
             </div>
             <div class="grid gap-1 sm:grid-cols-[12rem_1fr] sm:gap-x-6">
               <dt class="text-sm font-medium text-white">Flexible hosting</dt>
               <dd class="landing-copy text-sm leading-relaxed text-white/60">
                 Stream from OBS Studio on your computer, or run the WHIP daemon
-                on a server with a faster uplink.
+                on a server to handle more viewers.
               </dd>
             </div>
           </dl>
@@ -749,15 +743,14 @@
               <summary
                 class="faq-summary py-2 text-sm font-medium text-white/90 hover:text-white"
               >
-                How is Tiwi different from other platforms?
+                How is Tiwi different?
               </summary>
               <p
                 class="landing-copy pb-3 pl-6 text-xs leading-relaxed text-white/60"
               >
                 Tiwi is free and open-source, built for direct streaming without
-                a platform in the middle. There are no ads, no viewer accounts,
-                and no quality paywalls, with sub-second latency at your own
-                bitrate and codec.
+                a platform in the middle. There are no ads or quality paywalls.
+                You stream at your own bitrate and codec with low latency.
               </p>
             </details>
 
@@ -779,15 +772,15 @@
               <summary
                 class="faq-summary py-2 text-sm font-medium text-white/90 hover:text-white"
               >
-                Is my stream private?
+                Who can access my stream?
               </summary>
               <p
                 class="landing-copy pb-3 pl-6 text-xs leading-relaxed text-white/60"
               >
-                Your stream can be private or public depending on where your
-                link is visible. The 256-bit stream token stays in the URL
-                fragment, signaling and media are encrypted end-to-end, and you
-                can regenerate the link to revoke access.
+                Anyone with your link. Share it privately with friends or post
+                it publicly. The 256-bit stream token stays in the URL fragment,
+                signaling and media are encrypted end-to-end, and you can
+                regenerate the link to revoke access.
               </p>
             </details>
 
@@ -803,7 +796,7 @@
                 Viewer capacity is bounded by your upload bandwidth, since each
                 viewer receives a separate stream. Run Tiwi on your computer for
                 small groups, or run the standalone WHIP daemon on a server with
-                a fast uplink to reach more viewers.
+                a fast uplink to handle more viewers.
               </p>
             </details>
 

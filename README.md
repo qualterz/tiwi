@@ -2,10 +2,9 @@
 
 Live stream straight to your viewers.
 
-- **Real-time video** — Sub-second WebRTC video with no re-encoding, at your own bitrate and codec (H.264, HEVC, or AV1 with Opus audio).
-- **Link-based access** — Watch in any browser with end-to-end encryption and no accounts or installs.
-- **Built-in chat** — Live chat right next to the stream.
-- **Flexible hosting** — Stream from OBS Studio on your computer, or run the WHIP daemon on a server with a faster uplink.
+- **Real-time video:** Low-latency WebRTC at your own bitrate and codec (H.264, HEVC, or AV1).
+- **Link-based access:** Viewers open your link in any browser to watch and chat over an encrypted connection.
+- **Flexible hosting:** Stream from OBS Studio on your computer, or run the WHIP daemon on a server to handle more viewers.
 
 ## Quick start
 
@@ -61,7 +60,7 @@ The 256-bit stream token stays in the watch URL's `#fragment`, so requests to th
 
 ### Limits
 
-- Viewer capacity is bounded by your upload bandwidth, since each viewer receives a separate stream. Run Tiwi on your computer for small groups, or on a server with a fast uplink to reach more viewers. In the standalone daemon, set `max_peers` or `max_uplink_mbps` to avoid saturating your connection.
+- Viewer capacity is bounded by your upload bandwidth, since each viewer receives a separate stream. Run Tiwi on your computer for small groups, or on a server with a fast uplink to handle more viewers. In the standalone daemon, set `max_peers` or `max_uplink_mbps` to avoid saturating your connection.
 - NAT traversal uses STUN only, with no TURN relay. Symmetric NATs or strict firewalls may block direct peer connections unless you forward UDP ports (`media_port` through `media_port + shards` in the standalone daemon).
 - WebRTC playback requires no B-frames (`bf=0`). The OBS plugin enforces this setting automatically.
 
