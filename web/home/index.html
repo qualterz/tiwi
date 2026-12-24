@@ -79,15 +79,7 @@
                 "name": "How is Tiwi different?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Tiwi is free and open-source, built for direct streaming without a platform in the middle. There are no ads or quality paywalls. You stream at your own bitrate and codec with low latency."
-                }
-              },
-              {
-                "@type": "Question",
-                "name": "Do viewers need an account or app?",
-                "acceptedAnswer": {
-                  "@type": "Answer",
-                  "text": "No. Viewers open your watch link in any modern desktop or mobile browser and start watching immediately."
+                  "text": "Tiwi is free and open-source, built for direct streaming without a platform in the middle. There are no accounts, ads, or quality paywalls, and you stream at your own bitrate and codec with low latency."
                 }
               },
               {
@@ -100,6 +92,14 @@
               },
               {
                 "@type": "Question",
+                "name": "Do viewers see my IP address?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes, when streaming directly from your computer, since WebRTC connects viewers straight to your machine. If you share a link publicly and want to keep your home IP private, run the standalone daemon on a server."
+                }
+              },
+              {
+                "@type": "Question",
                 "name": "How many viewers can watch at once?",
                 "acceptedAnswer": {
                   "@type": "Answer",
@@ -108,10 +108,10 @@
               },
               {
                 "@type": "Question",
-                "name": "Can I use Tiwi without OBS Studio?",
+                "name": "Do I need to forward ports?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Yes. Run the standalone Tiwi daemon with any app that supports WHIP, locally or on a server."
+                  "text": "Usually no. Tiwi uses STUN to connect through most home networks automatically. Strict firewalls or symmetric NATs may block direct connections since there is no TURN relay, in which case you can forward UDP ports or run the daemon on a server."
                 }
               }
             ]
@@ -749,22 +749,9 @@
                 class="landing-copy pb-3 pl-6 text-xs leading-relaxed text-white/60"
               >
                 Tiwi is free and open-source, built for direct streaming without
-                a platform in the middle. There are no ads or quality paywalls.
-                You stream at your own bitrate and codec with low latency.
-              </p>
-            </details>
-
-            <details class="faq-item">
-              <summary
-                class="faq-summary py-2 text-sm font-medium text-white/90 hover:text-white"
-              >
-                Do viewers need an account or app?
-              </summary>
-              <p
-                class="landing-copy pb-3 pl-6 text-xs leading-relaxed text-white/60"
-              >
-                No. Viewers open your watch link in any modern desktop or mobile
-                browser and start watching immediately.
+                a platform in the middle. There are no accounts, ads, or quality
+                paywalls, and you stream at your own bitrate and codec with low
+                latency.
               </p>
             </details>
 
@@ -788,6 +775,22 @@
               <summary
                 class="faq-summary py-2 text-sm font-medium text-white/90 hover:text-white"
               >
+                Do viewers see my IP address?
+              </summary>
+              <p
+                class="landing-copy pb-3 pl-6 text-xs leading-relaxed text-white/60"
+              >
+                Yes, when streaming directly from your computer, since WebRTC
+                connects viewers straight to your machine. If you share a link
+                publicly and want to keep your home IP private, run the
+                standalone daemon on a server.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary
+                class="faq-summary py-2 text-sm font-medium text-white/90 hover:text-white"
+              >
                 How many viewers can watch at once?
               </summary>
               <p
@@ -804,13 +807,15 @@
               <summary
                 class="faq-summary py-2 text-sm font-medium text-white/90 hover:text-white"
               >
-                Can I use Tiwi without OBS Studio?
+                Do I need to forward ports?
               </summary>
               <p
                 class="landing-copy pb-3 pl-6 text-xs leading-relaxed text-white/60"
               >
-                Yes. Run the standalone Tiwi daemon with any app that supports
-                WHIP, locally or on a server.
+                Usually no. Tiwi uses STUN to connect through most home networks
+                automatically. Strict firewalls or symmetric NATs may block
+                direct connections since there is no TURN relay, in which case
+                you can forward UDP ports or run the daemon on a server.
               </p>
             </details>
           </div>
