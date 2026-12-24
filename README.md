@@ -3,7 +3,7 @@
 Live stream straight to your viewers.
 
 - **Real-time video:** Low-latency WebRTC at your own bitrate and codec (H.264, HEVC, or AV1).
-- **Link-based access:** Viewers open your link in any browser to watch and chat over an encrypted connection.
+- **Link-based access:** Viewers open your link in the browser to watch and chat over an encrypted connection.
 - **Flexible hosting:** Stream from OBS Studio on your computer, or run the WHIP daemon on a server to handle more viewers.
 
 ## Quick start
