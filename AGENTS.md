@@ -20,6 +20,6 @@ Write commits as a compact index over `git show` so future sessions avoid unnece
 Ground every claim in `git diff --staged` and session context.
 Refer to primary declarations with exact backticked identifiers.
 
-- **Title:** Single concise imperative line stating the intent.
-- **Overview (omit if the title suffices):** High-level mental model of the change, connecting the primary declarations.
-- **Decisions (omit if none):** Bullets for choices and constraints not inferable from the change.
+- Single concise imperative line stating the intent.
+- Plain paragraph giving the mental model and connecting primary declarations (omit if the title suffices).
+- Plain bullets for choices and constraints not inferable from the change (omit if none).
