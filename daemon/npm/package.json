@@ -1,6 +1,7 @@
 {
   "name": "@qualterz/tiwi",
   "description": "Direct live streaming daemon",
+  "license": "MIT",
   "type": "module",
   "bin": {
     "tiwi": "bin/tiwi.js"

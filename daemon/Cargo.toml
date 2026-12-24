@@ -1,6 +1,7 @@
 [package]
 name = "tiwi-daemon"
 edition = "2024"
+license = "MIT"
 
 [lib]
 name = "tiwi_daemon"

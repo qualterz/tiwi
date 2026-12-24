@@ -91,3 +91,7 @@ npm run build
 # Pre-commit formatting hook
 git config core.hooksPath .githooks
 ```
+
+## License
+
+Licensed under the [MIT License](LICENSE).

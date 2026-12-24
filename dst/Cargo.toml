@@ -1,6 +1,7 @@
 [package]
 name = "tiwi-dst"
 edition = "2024"
+license = "MIT"
 
 [lib]
 name = "tiwi_dst"
